@@ -67,6 +67,7 @@ from portfolio.connectors import (
     IndMoneyConnector,
     PortfolioConnector,
     StubConnector,
+    fresh_reads,
 )
 from portfolio.errors import (
     NonInrValue,
@@ -707,7 +708,10 @@ async def summary(
                     return {**payload, "manual": await _manual_block(session, user_id)}
 
     try:
-        payload = await _read_summary_payload(user_id, connector, session, request)
+        # `fresh` (the Refresh button) must reach the source, never a reading
+        # the connector is sharing between this user's concurrent callers.
+        with fresh_reads(fresh):
+            payload = await _read_summary_payload(user_id, connector, session, request)
     except PortfolioSourceError as exc:
         _fail(exc)
 
@@ -862,7 +866,7 @@ async def holdings_all(
             ]
     if not asset_names:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 snapshot = await connector.fetch_snapshot(user_id)
         except PortfolioSourceError as exc:
             _fail(exc)
@@ -909,7 +913,8 @@ async def holdings_all(
                 request, user_id, connector, asset_type
             )
 
-    fetched = await asyncio.gather(*(_one(t) for t in missing))
+    with fresh_reads(fresh):
+        fetched = await asyncio.gather(*(_one(t) for t in missing))
     # Phase 3 — serialize + cache, sequential again. Only `ok` rows are
     # cached, and the FD manual merge stays after the write (B10): manual rows
     # are freshly valued on every read, never baked into the vendor answer.
@@ -976,7 +981,7 @@ async def holdings(
             )
     if payload is None:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 rows = await connector.fetch_holdings(user_id, parsed)
         except PortfolioSourceError as exc:
             _fail(exc)

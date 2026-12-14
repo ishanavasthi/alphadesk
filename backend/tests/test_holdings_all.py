@@ -164,3 +164,44 @@ async def test_second_walk_is_free_and_fresh_re_reads(db_env, monkeypatch) -> No
         assert connector.snapshot_calls == 1
         client.get("/portfolio/holdings/all?fresh=1")
         assert connector.holdings_calls > walked  # bypass re-reads the source
+
+
+# --------------------------------------------------------------------------- #
+# A whole cold dashboard open asks the source each question once
+# --------------------------------------------------------------------------- #
+def test_a_cold_open_reads_each_question_from_the_source_once(monkeypatch):
+    """Summary, the holdings batch and the AI overview share one reading.
+
+    Before, the overview re-read the snapshot and every bucket the dashboard
+    had just read (and the opportunistic capture did it a third time), so a
+    cold open spent 3 x (1 snapshot + N holdings) calls — past IND Money's
+    15/min per-tool limit on a 6-bucket portfolio — and paid every one of those
+    ~200 ms round trips again. Fails if any route goes back to re-reading.
+    """
+    from collections import Counter
+
+    from api.routes import overview as overview_route
+    from portfolio.connectors import IndMoneyConnector
+    from tests.ind_money_transport import FixtureTransport
+
+    async def linked() -> dict:
+        return {"authenticated": True, "expires_in_sec": 3000}
+
+    transport = FixtureTransport()
+    connector = IndMoneyConnector(transport=transport, auth_status=linked)
+    monkeypatch.setattr(overview_route, "_llm_configured", lambda: False)
+    for client in _client(connector):
+        assert client.get("/portfolio/summary").status_code == 200
+        batch = client.get("/portfolio/holdings/all").json()["buckets"]
+        overview = client.post("/portfolio/overview")
+        assert overview.status_code == 200
+    listable = [b["asset_type"] for b in batch if b["status"] != "unsupported"]
+    calls = Counter(tool for tool, _ in transport.calls)
+    assert calls == Counter(
+        {
+            "networth_snapshot": 1,
+            "networth_holdings": len(listable),
+            "mf_sips": 1,
+            "indian_stocks_sips": 1,
+        }
+    )
