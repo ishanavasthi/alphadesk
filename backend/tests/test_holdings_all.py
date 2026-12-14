@@ -166,6 +166,45 @@ async def test_second_walk_is_free_and_fresh_re_reads(db_env, monkeypatch) -> No
         assert connector.holdings_calls > walked  # bypass re-reads the source
 
 
+async def test_a_stale_summary_still_names_the_buckets(db_env, monkeypatch) -> None:
+    """Back after an hour: the bucket list comes from the summary being shown.
+
+    Inside the stale-while-revalidate window `/summary` serves the stale row,
+    and the dashboard maps the batch onto that row's buckets — so the batch
+    enumerates from it too, instead of waiting on a snapshot read first.
+    Past the window it reads the snapshot, as before.
+    """
+    from sqlalchemy import text
+
+    from db.models import User
+
+    import api.routes.portfolio as routes
+
+    monkeypatch.setattr(routes, "schedule_capture_if_missing", lambda *a, **k: None)
+    async with db_env() as session:
+        session.add(User(id="local"))
+        await session.commit()
+
+    async def age(hours: float) -> None:
+        async with db_env() as session:
+            await session.execute(
+                text("UPDATE portfolio_cache SET fetched_at = now() - make_interval(secs => :s)"),
+                {"s": hours * 3600},
+            )
+            await session.commit()
+
+    connector = _Counting()
+    for client in _client(connector):
+        assert client.get("/portfolio/summary").status_code == 200
+        await age(1)  # stale, inside the 6 h window
+        body = client.get("/portfolio/holdings/all").json()
+        assert len(body["buckets"]) == 7
+        assert connector.snapshot_calls == 1  # no snapshot read in front
+        await age(7)  # past the window: a reader there waits for a real read
+        client.get("/portfolio/holdings/all")
+        assert connector.snapshot_calls == 2
+
+
 # --------------------------------------------------------------------------- #
 # A whole cold dashboard open asks the source each question once
 # --------------------------------------------------------------------------- #

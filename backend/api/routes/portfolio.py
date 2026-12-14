@@ -847,8 +847,9 @@ async def holdings_all(
     retry_after}` with the same status vocabulary the walk had. Rate-limit
     discipline is unchanged: the same calls, paced in one place instead of N.
 
-    The bucket set comes from the cached summary when fresh enough, else one
-    snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
+    The bucket set comes from the cached summary — fresh, or stale inside the
+    summary's stale-while-revalidate window, since that is the row the reader
+    is being shown — else one snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
     whole call — there is no bucket list without it.
     """
     asset_names: list[str] = []
@@ -858,6 +859,21 @@ async def holdings_all(
                 session, user_id, portfolio_cache.summary_key(),
                 max_age=SUMMARY_TTL_SECONDS,
             )
+        if summary_cached is None and session is not None:
+            # Past the TTL but inside the stale-while-revalidate window, the
+            # summary row is exactly what `/summary` is serving this reader
+            # right now, and the dashboard maps the batch onto *that* row's
+            # buckets. Taking the list from it keeps the two in step and saves
+            # a source round trip in front of every bucket read; the summary's
+            # own background revalidation re-reads the snapshot regardless.
+            with span(request, CACHE):
+                stale = await portfolio_cache.get_with_age(
+                    session, user_id, portfolio_cache.summary_key()
+                )
+            if stale is not None:
+                age = (datetime.now(timezone.utc) - stale[1]).total_seconds()
+                if age <= SUMMARY_STALE_MAX_SECONDS:
+                    summary_cached = stale[0]
         if summary_cached is not None:
             asset_names = [
                 s.get("asset_type", "")
