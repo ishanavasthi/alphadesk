@@ -88,6 +88,7 @@ Mark secrets as **Secret**.
 | `ANTHROPIC_API_KEY` | your Anthropic key (`sk-ant-…`) | secret; only needed when a family names `provider=anthropic` |
 | `ANTHROPIC_WORKSPACE_ID` | `wrkspc_…` | only for an Anthropic key **not** scoped to a workspace — sent as `anthropic-workspace-id`; without it such a key is refused (400) |
 | `IND_MONEY_MCP_URL` | `https://mcp.indmoney.com/mcp` | the MCP server |
+| `IND_MONEY_MCP_SESSION_REUSE` | leave unset | optional kill switch: `0` makes every tool call open and close its own MCP session again (6 HTTP requests per call instead of 1). Only for an IND Money server that misbehaves with reused sessions |
 | `IND_MONEY_AUTH_REDIRECT` | `https://<user>-alphadesk.hf.space/auth/callback` | **critical** — exact public backend URL |
 | `CORS_ALLOW_ORIGINS` | `https://alphadesk.ishanavasthi.in,https://<your-vercel>.vercel.app` | comma-separated frontend origins |
 | `FRONTEND_BASE_URL` | `https://alphadesk.ishanavasthi.in` | optional — where `/auth/callback` sends the browser after linking. Defaults to the **first** `CORS_ALLOW_ORIGINS` entry, so set it only when that first entry is not the site users are on. Unset *and* no CORS origins ⇒ the callback renders its standalone page instead of redirecting (local single-tenant dev) |
