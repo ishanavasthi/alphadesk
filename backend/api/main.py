@@ -129,6 +129,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Every dashboard read carries `Authorization`, so each distinct URL costs a
+    # preflight — a full India<->us-east-1 round trip (~230 ms) before the real
+    # request. The default lets the browser reuse that answer for 10 minutes;
+    # 2 h is Chromium's ceiling (Firefox allows 24 h). The real responses still
+    # carry their own CORS headers, which the browser checks every time.
+    max_age=7200,
 )
 
 # Read-only portfolio routes for the D1 dashboard (card D1). Every route is
