@@ -22,7 +22,8 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from pydantic import BaseModel, ConfigDict, Field
 
-from tools.ind_money_auth import MCPAuthError, get_access_token
+from tools import mcp_sessions
+from tools.ind_money_auth import MCPAuthError, ambient_user_id, get_access_token
 
 # Valid categories for get_indian_stocks_movers (from the live tool schema).
 MOVER_CATEGORIES = (
@@ -69,16 +70,21 @@ def _unwrap(data: Any) -> Any:
 
 
 async def _call_mcp_tool(
-    tool_name: str, arguments: Optional[dict] = None, *, token: Optional[str] = None
+    tool_name: str,
+    arguments: Optional[dict] = None,
+    *,
+    token: Optional[str] = None,
+    owner: Optional[str] = None,
 ) -> Any:
     """Call ``tool_name`` on the IND Money MCP and return the unwrapped JSON.
 
     Pass ``token`` to call as a **specific user** — that is what the per-user
-    portfolio connector does (card F3), minting from that user's `AuthStore`.
-    Omitting it falls back to the ambient identity, which is the legacy v1
-    research pipeline's path: it asks for *market* data with no user in scope.
-    `ind_money_auth.ambient_user_id()` resolves that to the operator, never to
-    "whoever linked first".
+    portfolio connector does (card F3), minting from that user's `AuthStore` —
+    and ``owner`` (that user's id), which scopes the reusable MCP session
+    (`tools.mcp_sessions`) to them. Omitting the token falls back to the ambient
+    identity, which is the legacy v1 research pipeline's path: it asks for
+    *market* data with no user in scope. `ind_money_auth.ambient_user_id()`
+    resolves that to the operator, never to "whoever linked first".
 
     Raises ``MCPClientError`` on missing URL/auth, transport, or tool-level errors.
     """
@@ -91,16 +97,21 @@ async def _call_mcp_tool(
 
     if token is None:
         try:
-            token = await get_access_token()
+            owner = owner or await ambient_user_id()
+            token = await get_access_token(owner)
         except MCPAuthError as exc:
             raise MCPClientError(str(exc))
 
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-
-    async with streamablehttp_client(url, headers=headers) as (read_stream, write_stream, _):
-        async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
-            result = await session.call_tool(tool_name, args)
+    if mcp_sessions.reuse_enabled():
+        # One round trip per call on a session kept open for this user and
+        # token, instead of five (see `tools/mcp_sessions.py`).
+        result = await mcp_sessions.call_tool(url, token, owner, tool_name, args)
+    else:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        async with streamablehttp_client(url, headers=headers) as (read_stream, write_stream, _):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                result = await session.call_tool(tool_name, args)
 
     if getattr(result, "isError", False):
         raise MCPClientError(_extract_text(result) or f"{tool_name} returned an error")

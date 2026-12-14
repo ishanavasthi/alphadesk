@@ -338,8 +338,15 @@ def evict_connector(user_id: str) -> None:
     decrypted tokens. When the account is deleted the connector must go too, or a
     later request under a re-used id could be served by a stale one carrying
     credentials that no longer belong to anyone.
+
+    The user's open IND Money MCP sessions (`tools.mcp_sessions`) go with it:
+    each was opened with that user's bearer, so unlink, relink and account
+    deletion must not leave one behind.
     """
     _connectors.pop(user_id, None)
+    from tools.mcp_sessions import close_sessions
+
+    close_sessions(user_id)
 
 
 # --------------------------------------------------------------------------- #

@@ -210,7 +210,9 @@ def _default_transport(auth: Any) -> Transport:
 
     async def call(tool_name: str, arguments: Optional[dict]) -> Any:
         token = await auth.get_token()
-        return await _call_mcp_tool(tool_name, arguments, token=token)
+        return await _call_mcp_tool(
+            tool_name, arguments, token=token, owner=getattr(auth, "user_id", None)
+        )
 
     return call
 
