@@ -23,6 +23,7 @@ describe("privacy policy", () => {
       "Groq",
       "OpenAI",
       "LangSmith",
+      "Sentry",
       "Clerk",
       "Neon",
       "Hugging Face",
@@ -35,6 +36,15 @@ describe("privacy policy", () => {
   it("discloses that LangSmith tracing is conditional on an API key", () => {
     render(<PrivacyPage />);
     expect(screen.getByText(/only when a LangSmith API key is configured/i)).toBeTruthy();
+  });
+
+  it("discloses Sentry error tracking that never receives holdings or tokens", () => {
+    const { container } = render(<PrivacyPage />);
+    expect(container.textContent).toMatch(/Sentry/);
+    expect(container.textContent).toMatch(/error tracking/i);
+    expect(container.textContent).toMatch(
+      /never receives your holdings, net worth, broker tokens, cookies, query\s+strings or request bodies/i,
+    );
   });
 
   it("states retention: snapshots kept, raw payloads pruned at 90 days", () => {
@@ -53,6 +63,12 @@ describe("terms", () => {
     render(<TermsPage />);
     expect(screen.getAllByText(/No real orders are ever placed/i).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/not investment advice/i).length).toBeGreaterThan(0);
+  });
+
+  it("names Sentry as the error-tracking subprocessor", () => {
+    const { container } = render(<TermsPage />);
+    expect(container.textContent).toMatch(/Sentry/);
+    expect(container.textContent).toMatch(/error-tracking/i);
   });
 });
 

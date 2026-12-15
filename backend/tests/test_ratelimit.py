@@ -1,8 +1,9 @@
 """Request rate limits on the expensive surfaces (card L1).
 
 The middleware answers **429** past two ceilings — a per-caller cap and a global
-cap — on `/analyze`, `/portfolio/overview` and `/auth/login`. This is the
-request-rate limit; it is distinct from the overview's daily *spend* cap
+cap — on `/analyze`, `/portfolio/overview`, `/auth/login` and the browser error
+intake `/internal/client-error`. This is the request-rate limit; it is distinct
+from the overview's daily *spend* cap
 (`test_overview_api.py::test_overview_over_spend_cap_degrades`), which degrades
 rather than erroring because A1 forbids an error there.
 
@@ -165,5 +166,16 @@ def test_a_preflight_answer_is_reusable_for_two_hours(client: TestClient) -> Non
     assert resp.headers.get("access-control-max-age") == "7200"
 
 
-def test_all_three_expensive_surfaces_are_guarded() -> None:
-    assert set(GUARDED_PATHS) == {"/analyze", "/portfolio/overview", "/auth/login"}
+def test_guarded_surfaces() -> None:
+    """Every guarded path is named here; adding one is a deliberate edit.
+
+    The first three are the paid surfaces. `/internal/client-error` (issue #62)
+    costs nothing per call but is a public anonymous write, so it shares the
+    cap to keep an error loop from flooding the log or the Sentry quota.
+    """
+    assert set(GUARDED_PATHS) == {
+        "/analyze",
+        "/portfolio/overview",
+        "/auth/login",
+        "/internal/client-error",
+    }

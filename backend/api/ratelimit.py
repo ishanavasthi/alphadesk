@@ -39,7 +39,15 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 #: The surfaces this middleware guards, matched as exact path prefixes.
-GUARDED_PATHS: tuple[str, ...] = ("/analyze", "/portfolio/overview", "/auth/login")
+#: `/internal/client-error` is not a paid surface but is a public, anonymous
+#: write (issue #62): the cap is what keeps a browser error loop from flooding
+#: the log or the Sentry quota.
+GUARDED_PATHS: tuple[str, ...] = (
+    "/analyze",
+    "/portfolio/overview",
+    "/auth/login",
+    "/internal/client-error",
+)
 
 _WINDOW_ENV = "RATE_LIMIT_WINDOW_SECONDS"
 _PER_CALLER_ENV = "RATE_LIMIT_PER_CALLER_MAX"

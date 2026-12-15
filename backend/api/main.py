@@ -40,6 +40,14 @@ from pydantic import BaseModel, Field
 if os.environ.get("ALPHADESK_TESTING") != "1":
     load_dotenv()
 
+# Third-party error tracking (issue #62). Initialised BEFORE the FastAPI app is
+# constructed so Sentry's Starlette/FastAPI integration wraps it, and a strict
+# no-op when SENTRY_DSN is unset. Every event passes the privacy scrubber in
+# `observability.py` before it leaves the process; see that module.
+from observability import init_sentry  # noqa: E402
+
+init_sentry()
+
 from sqlalchemy import delete as sa_delete  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.dialects.postgresql import insert as pg_insert  # noqa: E402
@@ -47,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
 from api.routes.account import router as account_router  # noqa: E402
 from api.routes.goals import router as goals_router  # noqa: E402
+from api.routes.client_errors import router as client_errors_router  # noqa: E402
 from api.routes.internal import router as internal_router  # noqa: E402
 from api.routes.manual_fd import router as manual_fd_router  # noqa: E402
 from api.routes.exclusions import router as exclusions_router  # noqa: E402
@@ -184,6 +193,12 @@ app.include_router(overview_router)
 # operator and must not hold a secret that can read holdings or unlink the
 # account. See `api/routes/internal.py`.
 app.include_router(internal_router)
+
+# POST /internal/client-error — the browser's crash reports (issue #62).
+# Deliberately NOT behind CRON_SECRET (a browser cannot hold one), and it reads
+# nothing: it is rate-limited, body-capped and schema-validated, and forwards to
+# Sentry only after re-scrubbing server-side. See `api/routes/client_errors.py`.
+app.include_router(client_errors_router)
 
 # /portfolio/fds — manually entered fixed deposits (card B10). Same identity and
 # serialization as the rest of `/portfolio/*`, but the writes refuse (503) rather
