@@ -21,6 +21,7 @@ export function PortfolioShell({ children }: { children: ReactNode }) {
     summary,
     demo,
     refresh,
+    reconnect,
     loadingHoldings,
     revalidating,
     cooldown,
@@ -37,6 +38,7 @@ export function PortfolioShell({ children }: { children: ReactNode }) {
         linkHealth={summary.link_health}
         demo={demo}
         onRefresh={refresh}
+        onReconnect={reconnect}
         refreshing={loadingHoldings}
         updating={revalidating}
         cooldown={cooldown}

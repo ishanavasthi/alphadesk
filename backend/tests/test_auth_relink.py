@@ -24,9 +24,11 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from api.main import app
 from api.routes.portfolio import get_connector, reset_connector
+from db.models import BrokerLink
 from portfolio.models import LinkHealth
 from services import adoption, portfolio_cache
 from tests.clerk_stub import bearer, clerk, clerk_key  # noqa: F401
@@ -88,6 +90,52 @@ async def test_relink_evicts_a_connector_remembering_revocation(
     new = get_connector(USER)
     assert new is not old
     assert await new.link_health(USER) is LinkHealth.LINKED
+
+
+async def test_login_over_a_revoked_row_replaces_it(
+    db_env: Any, client: Any, clerk: rsa.RSAPrivateKey, broker: FakeBroker
+) -> None:
+    """One-click reconnect: /auth/login over a dead row must just work.
+
+    The revoked row is the state a real revocation leaves behind: tokens
+    cleared, status "revoked". The login flow has to reuse/overwrite it, not
+    demand an unlink first, and the callback has to write the new grant over
+    the same row.
+    """
+    await _link(client, clerk, USER)
+
+    # Kill the stored grant exactly as a revocation does: the status poll gets
+    # invalid_grant, clears the tokens and marks the row revoked.
+    store = auth.AuthStore.for_user(USER)
+    store._expires_at = 0.0
+    broker.token_status = 400
+    status = await store.status_verified()
+    assert status["authenticated"] is False and status["revoked"] is True
+
+    async with db_env() as session:
+        row = (
+            await session.execute(select(BrokerLink).where(BrokerLink.user_id == USER))
+        ).scalars().one()
+        old_id = row.id
+        assert row.status == "revoked"
+        assert row.access_token_enc is None and row.refresh_token_enc is None
+
+    broker.token_status = 200
+    # The same POST /auth/login a reconnect CTA sends.
+    started = await client.post("/auth/login", headers=bearer(clerk, USER))
+    assert started.status_code == 200, started.text
+    state = parse_qs(urlsplit(started.json()["authorization_url"]).query)["state"][0]
+    landed = await client.get(f"/auth/callback?code=abc&state={state}")
+    assert landed.status_code == 200
+
+    async with db_env() as session:
+        row = (
+            await session.execute(select(BrokerLink).where(BrokerLink.user_id == USER))
+        ).scalars().one()
+        assert row.id == old_id, "the dead row is overwritten, not duplicated"
+        assert row.status == "active"
+        assert row.access_token_enc is not None and row.refresh_token_enc is not None
+    assert await get_connector(USER).link_health(USER) is LinkHealth.LINKED
 
 
 async def test_relink_invalidates_the_users_cached_summary(

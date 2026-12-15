@@ -451,6 +451,23 @@ async def test_a_transient_refresh_failure_is_not_revocation(
     assert row is not None and row.status == "active", "credentials survive a 5xx"
 
 
+async def test_a_never_linked_user_is_not_reported_revoked(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """No link is not a revoked link (issue #80).
+
+    With no stored credential, `status_verified` used to set `_revoked = True`
+    before answering. That made a first-time user's status say "revoked", so the
+    Lab offered "Reconnect" to someone who had never connected. Revoked means a
+    stored grant was rejected; with no row there is nothing to reject.
+    """
+    status = await auth.auth_status(USER_A)
+
+    assert status["authenticated"] is False
+    assert status["revoked"] is False
+    assert await _row(db_env, USER_A) is None
+
+
 # --------------------------------------------------------------------------- #
 # The ambient credential sources are single-tenant dev only
 # --------------------------------------------------------------------------- #

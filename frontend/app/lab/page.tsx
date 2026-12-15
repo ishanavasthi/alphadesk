@@ -20,7 +20,7 @@ const PIPELINE = ["Scanner", "Research", "Analyst", "Risk Manager", "Execution"]
 export default function LabHome() {
   const [query, setQuery] = useState("");
   const [submitted, setSubmitted] = useState<string | null>(null);
-  const { authed } = useIndMoney();
+  const { authed, needsReconnect } = useIndMoney();
 
   // Every agent is fed by the IND Money MCP, so a query run while logged out can
   // only return an empty "0 candidates" pipeline. Gate the form instead.
@@ -119,14 +119,27 @@ export default function LabHome() {
       <ResumeRunCard />
 
       {/* Connection gate (issue #77): explanation only. The top bar owns the
-          single Connect action and the checking status, so the desk never asks
-          twice. The reason matters more than a second button: without a link the
-          whole pipeline has no market data and the scan returns 0 candidates. */}
+          single Connect (or, for a dead link, Reconnect) action and the checking
+          status, so the desk never asks twice. The reason matters more than a
+          second button: without a link the whole pipeline has no market data and
+          the scan returns 0 candidates. */}
       {authed === false ? (
         <div className="mt-4">
           <EmptyCallout icon="⚿">
-            <b className="font-semibold text-foreground">IND Money isn’t connected.</b> Every
-            agent reads NSE data through it — without a link the scan returns 0 candidates.
+            {needsReconnect ? (
+              <>
+                <b className="font-semibold text-foreground">
+                  IND Money access needs to be renewed.
+                </b>{" "}
+                The saved connection was revoked or can no longer be read. Reconnect
+                from the top bar to restore the Lab.
+              </>
+            ) : (
+              <>
+                <b className="font-semibold text-foreground">IND Money isn’t connected.</b> Every
+                agent reads NSE data through it — without a link the scan returns 0 candidates.
+              </>
+            )}
           </EmptyCallout>
         </div>
       ) : null}

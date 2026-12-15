@@ -456,6 +456,12 @@ class AuthStore:
         #: Set when a link row exists but `TOKEN_ENCRYPTION_KEY` cannot read it.
         #: Distinct from `_revoked`: nothing was revoked, we just lost the key.
         self._undecryptable = False
+        #: Whether a `broker_links` row exists (or was written) for this user.
+        #: A status poll with no credentials reports `revoked` only when there
+        #: was a link to reject: a user who never connected has nothing revoked,
+        #: and calling that state "revoked" is what made the Lab offer
+        #: "Reconnect" to someone on their first visit.
+        self._has_row = False
 
     # ------------------------------------------------------------- factories
     @classmethod
@@ -556,6 +562,7 @@ class AuthStore:
         row is treated as **unusable but present** — `needs_relink`, never
         `revoked` (nobody revoked anything) and never a crash.
         """
+        self._has_row = True
         self._expires_at = _epoch(row.expires_at)
         self._client_id = row.client_id
         self._redirect_uri = row.redirect_uri
@@ -652,6 +659,7 @@ class AuthStore:
                     )
                 )
                 await session.commit()
+                self._has_row = True
 
         if self._is_local_dev():
             self._persist_file()
@@ -944,9 +952,13 @@ class AuthStore:
             # (avoids rewriting the row on every logged-out status poll).
             if self._access or self._refresh or self._static:
                 await self._invalidate()
-            else:
+            elif self._has_row:
+                # A stored link with nothing left in it was rejected, so it is
+                # revoked rather than merely absent. A user who never linked has
+                # nothing to revoke: reporting REVOKED there made the Lab offer
+                # "Reconnect" on a first visit.
                 self._revoked = True
-            return self._logged_out(revoked=True)
+            return self._logged_out(revoked=self._revoked)
         except MCPAuthError:
             # Transient (network/5xx): keep creds, but report the truth for now.
             return self._logged_out(revoked=self._revoked)

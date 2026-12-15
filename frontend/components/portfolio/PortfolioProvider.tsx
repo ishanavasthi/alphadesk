@@ -247,6 +247,14 @@ export interface PortfolioContextValue {
   revalidating: boolean;
   throttle: number | null;
   refresh: () => void;
+  /**
+   * Replace a dead link (revoked / needs_relink): starts OAuth directly.
+   *
+   * Never an unlink first (issue #80) — the stored grant is already dead, and
+   * removing it would only flip the surface to the Connect gate on the way to
+   * the same authorization screen.
+   */
+  reconnect: () => void;
   cooldown: number;
   capture: () => Promise<void>;
   captureState: CaptureState;
@@ -438,6 +446,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       const reason = params.get("reason") ?? "";
       setConnectError(LINK_FAILURES[reason] ?? LINK_FAILURES.failed);
     }
+    // A successful return means the grant was just replaced. Whatever is
+    // remembered from before the round trip described the dead one, so forget
+    // it before the first load reads the memory: otherwise the dashboard
+    // instant-paints the stale "access revoked" summary for one frame
+    // (issue #80). The backend has already evicted its own caches.
+    if (outcome === "connected") resetPortfolioMemory();
     params.delete("ind");
     params.delete("reason");
     const rest = params.toString();
@@ -948,6 +962,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   // The Connect button routes through the link-time consent screen (card L1) —
   // there is no path to `/auth/login` here that skips it.
   const connect = useCallback(() => beginConsent(runConnect), [beginConsent, runConnect]);
+  // A dead link reconnects through the same consent screen, worded as a
+  // replacement (issue #80). No unlink is sent: the row is overwritten by the
+  // callback.
+  const reconnect = useCallback(
+    () => beginConsent(runConnect, "reconnect"),
+    [beginConsent, runConnect],
+  );
 
   /**
    * Switch the sector card to one asset type (or back to the whole portfolio).
@@ -1069,6 +1090,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
             revalidating,
             throttle,
             refresh,
+            reconnect,
             cooldown,
             capture,
             captureState,
@@ -1119,6 +1141,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       revalidating,
       throttle,
       refresh,
+      reconnect,
       cooldown,
       capture,
       captureState,
