@@ -141,4 +141,4 @@ def test_label_says_arithmetic_not_prediction() -> None:
     lowered = LABEL.lower()
     assert "arithmetic" in lowered
     assert "not an ai prediction" in lowered
-    assert "not investment advice" in lowered
+    assert "not financial advice" in lowered

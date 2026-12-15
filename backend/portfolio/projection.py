@@ -47,7 +47,7 @@ MAX_CAGR_PCT = Decimal("100")
 #: so the API and its tests assert on the same string the card renders.
 LABEL = (
     "Scenario arithmetic on the assumptions you chose \u2014 not an AI prediction "
-    "of returns, and not investment advice."
+    "of returns, and not financial advice."
 )
 
 #: When contributions enter the walk. Echoed in the API response so the
