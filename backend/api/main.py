@@ -655,15 +655,21 @@ async def auth_status_endpoint(
 @app.post("/auth/login")
 async def auth_login_endpoint(
     user_id: str = Depends(_link_identity),
+    session: Optional[AsyncSession] = Depends(optional_session),
 ) -> Dict[str, str]:
     """Begin an OAuth login for the signed-in user; returns the URL to open.
 
     The `state` this mints is written to `oauth_pending` bound to ``user_id``
     before the URL is handed out, so the callback can establish the owner
     without trusting anything the returning browser carries.
+
+    ``session`` is the request's own dependency session (the same object
+    `_link_identity` already used, since FastAPI caches a dependency within a
+    request). Threaded into `begin_login` so the store hydration and the
+    pending-row write share one connection and transaction (issue #93).
     """
     try:
-        url = await begin_login(user_id, AUTH_REDIRECT_URI)
+        url = await begin_login(user_id, AUTH_REDIRECT_URI, session=session)
     except MCPAuthError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return {"authorization_url": url}

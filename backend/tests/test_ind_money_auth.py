@@ -680,3 +680,19 @@ async def test_the_store_cache_is_bounded(db_env: Any) -> None:
         auth.AuthStore.for_user(f"user_{index}")
     assert len(auth._stores) <= auth._CACHE_MAX
     assert len(auth._locks) <= auth._CACHE_MAX
+
+
+# --------------------------------------------------------------------------- #
+# One HTTP client per process (issue #93)
+# --------------------------------------------------------------------------- #
+def test_http_client_is_shared_across_calls() -> None:
+    """Every OAuth step reuses one client: a fresh `AsyncClient` per call meant
+    a fresh TLS handshake for discovery, registration, token and revocation."""
+    auth.reset_http_client()
+    first = auth._http_client()
+    try:
+        assert auth._http_client() is first
+    finally:
+        auth.reset_http_client()
+    assert auth._http_client() is not first
+    auth.reset_http_client()

@@ -326,10 +326,10 @@ hostname. Transaction mode does not support SQL-level `PREPARE`/`DEALLOCATE`,
 3. **Run Alembic against the direct, non-pooled endpoint.** Migrations are
    infrequent, don't need pooling, and this sidesteps pooler/DDL edge cases.
 
-Current state: `backend/db/session.py:143` sets `pool_pre_ping=True` and
-**nothing else** — no `pool_recycle`, no `statement_cache_size`, and no
-distinction between the pooled and direct endpoints. F1 anticipated half of
-this.
+Current state: `backend/db/session.py` sets `pool_recycle=240` (below Neon's
+5-minute scale-to-zero window) and keeps `pool_pre_ping=True` for the failures
+recycle cannot predict (issue #93). There is still **no** `statement_cache_size`
+and no distinction between the pooled and direct endpoints.
 
 **Free-tier arithmetic worth knowing.** 100 CU-hours/month is designed for
 serverless functions. We run a *long-lived* FastAPI process with a SQLAlchemy
@@ -399,9 +399,10 @@ Reopen this decision if any of these become true — otherwise don't.
   403 to automated fetching.** L1 requires naming subprocessors in the privacy
   policy, and Clerk would be the third alongside Groq and OpenAI. Someone has to
   open that page by hand or request the list from Clerk support before L1 ships.
-- **The Neon connection settings above are unapplied.** They will bite the first
-  time the Space runs against Neon's pooled endpoint, and are invisible until
-  then.
+- **The Neon connection settings above are partly unapplied.** `pool_recycle`
+  and pre-ping are in place (issue #93); `statement_cache_size` and the
+  pooled/direct endpoint split are not, and will bite the first time the Space
+  runs against Neon's pooled endpoint.
 - **The DPDP processor characterisation is inference, not verified** against any
   Clerk statement about India. Worth a legal read before inviting users, not
   after.

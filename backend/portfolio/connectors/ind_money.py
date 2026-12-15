@@ -32,7 +32,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, ClassVar, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, ClassVar, Optional
 
 from portfolio.errors import (
     NonInrValue,
@@ -62,6 +62,9 @@ from portfolio.models import (
 )
 
 from .base import LOCAL_USER_ID, PortfolioConnector, fresh_reads_requested
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
 
 Transport = Callable[[str, Optional[dict]], Awaitable[Any]]
 
@@ -287,6 +290,23 @@ class IndMoneyConnector(PortfolioConnector):
         #: (tool, args) -> (loop, future of (payload, as_of), started fresh?)
         #: for reads in flight.
         self._inflight: dict[str, tuple[Any, "asyncio.Future[tuple[dict, datetime]]", bool]] = {}
+
+    async def prepare(self, session: Optional[AsyncSession]) -> None:
+        """Hydrate this user's `AuthStore` on the request's session (issue #93).
+
+        A cold store otherwise opens its own session for the single SELECT of
+        the `broker_links` row — a second pool checkout on the first request
+        after a restart or cache eviction. `ensure_loaded` caches its answer, so
+        every later request is a no-op. Only a real `AuthStore` is hydrated:
+        tests inject lighter doubles that have no row to read.
+        """
+        if session is None:
+            return
+
+        from tools.ind_money_auth import AuthStore
+
+        if isinstance(self._auth, AuthStore):
+            await self._auth.ensure_loaded(session=session)
 
     # ----------------------------------------------------------------- guards
     def _check_user(self, user_id: str) -> None:
