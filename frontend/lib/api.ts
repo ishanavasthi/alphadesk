@@ -702,6 +702,69 @@ export function getPortfolioHistory(days = 90, signal?: AbortSignal): Promise<Hi
 }
 
 // --------------------------------------------------------------------------- #
+// Projection (issue #57) — scenario arithmetic, not a forecast
+// --------------------------------------------------------------------------- #
+
+/** One year of the projection. `year: 0` is today, before anything moves. */
+export interface ProjectionYear {
+  year: number;
+  /** Projected corpus at the end of that year. */
+  value: string;
+  /** Contributions made by then (the opening corpus is not counted here). */
+  contributed: string;
+  /** The part of `value` the assumed return produced. Negative is possible. */
+  growth: string;
+}
+
+export interface ProjectionAssumptions {
+  corpus: string;
+  cagr_pct: string;
+  monthly_contribution: string;
+  years: number;
+  compounding: "monthly";
+  contribution_timing: "end_of_month";
+}
+
+export interface ProjectionResponse {
+  currency: string;
+  /**
+   * Always `"arithmetic"`. The series is a deterministic computation on the
+   * user's assumptions — never a model's guess at returns.
+   */
+  basis: "arithmetic";
+  /** The mandatory framing sentence; surfaces render it verbatim. */
+  label: string;
+  assumptions: ProjectionAssumptions;
+  series: ProjectionYear[];
+  note: string;
+}
+
+export interface ProjectionInput {
+  corpus: string;
+  cagr_pct: string;
+  monthly_contribution: string;
+  years: number;
+}
+
+/**
+ * POST /portfolio/projection — the year-by-year series for these assumptions.
+ *
+ * Money goes over as strings for the same reason it comes back as strings: the
+ * backend computes in `Decimal`, and a float on the way in would round before
+ * the first month. The response is labelled arithmetic; the UI must keep that
+ * label visible.
+ */
+export function getProjection(
+  input: ProjectionInput,
+  signal?: AbortSignal,
+): Promise<ProjectionResponse> {
+  return portfolioFetch<ProjectionResponse>("/portfolio/projection", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+// --------------------------------------------------------------------------- #
 // Top movers (card B8)
 // --------------------------------------------------------------------------- #
 

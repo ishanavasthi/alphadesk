@@ -52,6 +52,7 @@ from api.routes.exclusions import router as exclusions_router  # noqa: E402
 from api.routes.overview import router as overview_router  # noqa: E402
 from api.routes.portfolio import evict_connector  # noqa: E402
 from api.routes.portfolio import router as portfolio_router  # noqa: E402
+from api.routes.projection import router as projection_router  # noqa: E402
 from db.models import BrokerLink, Watchlist, utcnow  # noqa: E402
 from graph.graph import alphaDesk_graph, resume_after_approval  # noqa: E402
 from graph.state import PortfolioState  # noqa: E402
@@ -159,6 +160,11 @@ app.add_middleware(
 # per-user and JWT-gated (`portfolio_identity`); the interim C0 admin path was
 # removed at card L1. See `api/routes/portfolio.py`.
 app.include_router(portfolio_router)
+
+# POST /portfolio/projection (issue #57): scenario arithmetic on the user's own
+# assumptions. Same identity as the rest of /portfolio/*, but it reads no source
+# and no database — the corpus comes in the body and the series goes out.
+app.include_router(projection_router)
 
 # The AI overview panel (card A1): POST /portfolio/overview streams the narrative
 # the multi-agent graph writes over Python-computed metrics. Same identity and

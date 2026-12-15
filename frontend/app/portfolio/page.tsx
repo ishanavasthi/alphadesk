@@ -6,6 +6,7 @@ import { CapStrip } from "@/components/portfolio/CapStrip";
 import { Greeting } from "@/components/portfolio/Greeting";
 import { ManualFds } from "@/components/portfolio/ManualFds";
 import { NetWorthTrend } from "@/components/portfolio/NetWorthTrend";
+import { Projection } from "@/components/portfolio/Projection";
 import { TopMovers } from "@/components/portfolio/TopMovers";
 import { usePortfolio } from "@/components/portfolio/PortfolioProvider";
 import { StalenessBanner } from "@/components/portfolio/StalenessBanner";
@@ -100,6 +101,17 @@ export default function PortfolioOverviewPage() {
           snapshots and makes no fresh source call. */}
       <div className="mt-4">
         <TopMovers refreshKey={exclusionsVersion} />
+      </div>
+
+      {/* Scenario arithmetic, below the measured history: the trend says what
+          happened, this says what the reader's own assumptions would do next.
+          It is labelled as arithmetic on the card, names no instrument, and
+          its contributions are a flat monthly input until the flow series
+          exists. */}
+      <div className="mt-4">
+        <Projection
+          corpus={num(adjusted.summary.current_value) ?? num(adjusted.summary.net_worth)}
+        />
       </div>
 
       {/* Below the movers, per card B10: everything above this line is the
