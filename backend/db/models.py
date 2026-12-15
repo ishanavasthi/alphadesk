@@ -22,11 +22,15 @@
                        first user-authored rows in the schema, kept because the
                        source's FD reporting is unreliable and an FD's value is
                        computed from its terms rather than quoted.
+    manual_investments other holdings the user entered by hand (issue #55):
+                       gold, unlisted equity, property, EPF elsewhere… whose
+                       value only the user can state.
     holding_exclusions source holdings the user excluded from every figure
                        (#65's misreported FDs), applied at read time.
 
 **Cascade semantics.** `broker_links.user_id`, `oauth_pending.user_id`,
-`snapshot_days.user_id`, `watchlist.user_id`, `manual_fds.user_id` and
+`snapshot_days.user_id`, `watchlist.user_id`, `manual_fds.user_id`,
+`manual_investments.user_id` and
 `holding_exclusions.user_id` are
 declared `ON DELETE CASCADE` *at the FK level*, as are
 `snapshot_holdings.snapshot_id` and `snapshot_raw.snapshot_id`. Deleting a
@@ -435,6 +439,63 @@ class ManualFd(SQLModel, table=True):
 
 
 # --------------------------------------------------------------------------- #
+# Other manually entered holdings (issue #55)
+# --------------------------------------------------------------------------- #
+class ManualInvestment(SQLModel, table=True):
+    """One holding the user typed in themselves that is not a fixed deposit.
+
+    The complement of :class:`ManualFd`, and deliberately a separate table from
+    it. An FD's value is **computed** from its terms; everything here (physical
+    gold, unlisted shares, property, an EPF account held elsewhere) has no terms
+    to compute from, so its value is a figure only the user can state. Forcing
+    both shapes into one table would make every FD column nullable and every
+    read branch on a discriminator, for no gain over two honest tables that
+    share the same `source="manual"` identity and the same `Holding` bridge.
+
+    Nothing derived is stored: ``invested_amount`` is the cost basis the user
+    chose to record (``NULL`` when unknown, never ``0``), and P&L is re-derived
+    from the two numbers on every read through `portfolio.models.derive_pnl`.
+
+    **No Fernet**, for the same reason as `ManualFd`: this is user-owned
+    financial reference data, not a credential, and encryption would make it
+    unsummable.
+
+    `user_id` cascades from `users`, so L1's delete-my-data needs no code here.
+    """
+
+    __tablename__ = "manual_investments"
+
+    #: Server-generated uuid4 hex. `(source, external_id)` is M1's identity pair
+    #: in the Holding bridge, with this id as the external_id.
+    id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True, max_length=32)
+    user_id: str = Field(
+        foreign_key="users.id",
+        ondelete="CASCADE",
+        index=True,
+        max_length=255,
+    )
+    #: The manual class, e.g. ``gold``, ``epf``, ``real_estate``. A plain string:
+    #: `services.manual_investment` owns the vocabulary and maps it onto M1's
+    #: `AssetType`, so adding a class is a code change, not a migration.
+    kind: str = Field(max_length=32)
+    #: What the user calls it. Their label, never normalized.
+    label: str = Field(max_length=120)
+    #: What it cost, when the user knows. ``NULL`` means unknown — never ``0``
+    #: (M1 rule 2: a zero fed into P&L fabricates a 100% gain).
+    invested_amount: Decimal | None = Field(
+        default=None, sa_column=_money_column(nullable=True)
+    )
+    #: What it is worth, as the user states it. The one number this row exists
+    #: for, and AlphaDesk never re-prices it behind their back.
+    current_value: Decimal = Field(sa_column=_money_column())
+    #: The day `current_value` was true, in the user's own terms. The honest
+    #: answer to "how current is this number" is this date, not the row's mtime.
+    valued_on: date = Field(sa_column=Column(Date, nullable=False))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
+# --------------------------------------------------------------------------- #
 # Holdings the user excluded from every figure
 # --------------------------------------------------------------------------- #
 class HoldingExclusion(SQLModel, table=True):
@@ -474,6 +535,7 @@ __all__ = [
     "BrokerLink",
     "HoldingExclusion",
     "ManualFd",
+    "ManualInvestment",
     "OAuthPending",
     "PortfolioCache",
     "SQLModel",

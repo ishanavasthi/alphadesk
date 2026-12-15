@@ -6,6 +6,7 @@ import { CapStrip } from "@/components/portfolio/CapStrip";
 import { Greeting } from "@/components/portfolio/Greeting";
 import { Goal } from "@/components/portfolio/Goal";
 import { ManualFds } from "@/components/portfolio/ManualFds";
+import { ManualInvestments } from "@/components/portfolio/ManualInvestments";
 import { NetWorthTrend } from "@/components/portfolio/NetWorthTrend";
 import { Projection } from "@/components/portfolio/Projection";
 import { TopMovers } from "@/components/portfolio/TopMovers";
@@ -44,6 +45,7 @@ export default function PortfolioOverviewPage() {
     overview,
     setOverview,
     manual,
+    manualInvestments,
     adjusted,
     exclusionsVersion,
   } = usePortfolio();
@@ -75,6 +77,7 @@ export default function PortfolioOverviewPage() {
         countIsPartial={loadingHoldings}
         holdingsHref="/portfolio/holdings"
         manual={manual}
+        manualInvestments={manualInvestments}
         excluded={adjusted}
       />
 
@@ -130,6 +133,12 @@ export default function PortfolioOverviewPage() {
           keeps that distinction visible wherever the card is read. */}
       <div className="mt-4">
         <ManualFds />
+      </div>
+
+      {/* The rest of the user-supplied holdings (issue #55): same rule as the
+          FD card above it, same caption in the header. */}
+      <div className="mt-4">
+        <ManualInvestments />
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">

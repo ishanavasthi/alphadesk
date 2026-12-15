@@ -8,8 +8,9 @@ catch before it can happen for real.
 
 The exhaustiveness is deliberate: the test seeds `users`, `broker_links`,
 `oauth_pending`, `snapshot_days`, `snapshot_holdings`, `snapshot_raw`,
-`watchlist`, `portfolio_cache`, `manual_fds` and `holding_exclusions` — the whole
-schema (V2_PLAN §6, issue #15, card B10, #65) — plus the Lab's in-memory registries and the no-database
+`watchlist`, `portfolio_cache`, `manual_fds`, `manual_investments` and
+`holding_exclusions` — the whole schema (V2_PLAN §6, issue #15, card B10,
+issue #55, #65) — plus the Lab's in-memory registries and the no-database
 watchlist fallback, then asserts each is empty for the user afterward.
 """
 
@@ -33,6 +34,7 @@ from db.models import (
     BrokerLink,
     HoldingExclusion,
     ManualFd,
+    ManualInvestment,
     OAuthPending,
     PortfolioCache,
     SnapshotDay,
@@ -59,6 +61,7 @@ ALL_MODELS = (
     Watchlist,
     PortfolioCache,
     ManualFd,
+    ManualInvestment,
     HoldingExclusion,
 )
 
@@ -162,6 +165,18 @@ async def _seed_every_table(maker: Any) -> None:
                 compounding="quarterly",
                 start_date=date(2025, 1, 1),
                 maturity_date=date(2026, 1, 1),
+                created_at=_now(),
+                updated_at=_now(),
+            )
+        )
+        session.add(
+            ManualInvestment(
+                user_id=USER,
+                kind="gold",
+                label="Family gold",
+                invested_amount=Decimal("250000.00"),
+                current_value=Decimal("400000.00"),
+                valued_on=date(2026, 8, 1),
                 created_at=_now(),
                 updated_at=_now(),
             )

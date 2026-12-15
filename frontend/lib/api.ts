@@ -449,12 +449,25 @@ export interface PortfolioSummary {
    * backend that predates B10 or has no database — hence optional.
    */
   manual?: ManualTotals | null;
+  /**
+   * What the reader tracks by hand that is not a fixed deposit (issue #55):
+   * gold, property, unlisted shares, EPF elsewhere. Same additive contract as
+   * `manual`, kept as its own block so an FD figure can never quietly include a
+   * house. Absent on a backend that predates it or has no database.
+   */
+  manual_investments?: ManualInvestmentTotals | null;
 }
 
 /** The manual side of the net worth: what it adds up to, and how many rows. */
 export interface ManualTotals {
   total: string;
   fd_count: number;
+}
+
+/** The non-FD manual rows: stated values, summed. */
+export interface ManualInvestmentTotals {
+  total: string;
+  count: number;
 }
 
 export interface PortfolioHolding {
@@ -1052,6 +1065,102 @@ export function deleteFd(id: string, signal?: AbortSignal): Promise<void> {
   return portfolioFetch<void>(`/portfolio/fds/${encodeURIComponent(id)}`, signal, {
     method: "DELETE",
   });
+}
+
+// --------------------------------------------------------------------------- #
+// Manual investments (issue #55) — user-supplied holdings
+// --------------------------------------------------------------------------- #
+
+/**
+ * The manual asset classes the card offers.
+ *
+ * Fixed deposits are deliberately absent: they have their own card and their
+ * own terms-based valuation (`ManualFd`), and a second way to enter one would
+ * be a second way to count it.
+ */
+export type ManualInvestmentKind =
+  | "gold"
+  | "unlisted_equity"
+  | "real_estate"
+  | "epf"
+  | "ppf"
+  | "nps"
+  | "bond"
+  | "other";
+
+/**
+ * One manually-entered holding whose value only the reader can state.
+ *
+ * `current_value` is theirs, not a market quote, and `valued_on` is the day it
+ * was true. `pnl`/`pnl_pct` are the server's derivation from the optional cost
+ * basis (`invested_amount`) and are null when it is unknown.
+ */
+export interface ManualInvestment {
+  id: string;
+  kind: ManualInvestmentKind;
+  asset_type: string;
+  asset_type_raw: string | null;
+  label: string;
+  invested_amount: string | null;
+  current_value: string;
+  pnl: string | null;
+  pnl_pct: string | null;
+  valued_on: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ManualInvestmentList {
+  investments: ManualInvestment[];
+  /** Why the list is empty when it is empty for a reason (no database). */
+  note: string | null;
+}
+
+/** What a write sends. `invested_amount` omitted means "cost basis unknown". */
+export interface ManualInvestmentInput {
+  kind: ManualInvestmentKind;
+  label: string;
+  invested_amount?: string | null;
+  current_value: string;
+  valued_on: string;
+}
+
+/** GET /portfolio/manual-investments — every manual holding this caller owns. */
+export function listInvestments(signal?: AbortSignal): Promise<ManualInvestmentList> {
+  return portfolioFetch<ManualInvestmentList>("/portfolio/manual-investments", signal);
+}
+
+/** POST /portfolio/manual-investments — 503 `no_database` when there is none. */
+export function createInvestment(
+  input: ManualInvestmentInput,
+  signal?: AbortSignal,
+): Promise<ManualInvestment> {
+  return portfolioFetch<ManualInvestment>("/portfolio/manual-investments", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+/** PATCH /portfolio/manual-investments/{id} — an explicit null clears cost basis. */
+export function updateInvestment(
+  id: string,
+  patch: Partial<ManualInvestmentInput>,
+  signal?: AbortSignal,
+): Promise<ManualInvestment> {
+  return portfolioFetch<ManualInvestment>(
+    `/portfolio/manual-investments/${encodeURIComponent(id)}`,
+    signal,
+    { method: "PATCH", body: patch },
+  );
+}
+
+/** DELETE /portfolio/manual-investments/{id} — 204. Someone else's id is 404. */
+export function deleteInvestment(id: string, signal?: AbortSignal): Promise<void> {
+  return portfolioFetch<void>(
+    `/portfolio/manual-investments/${encodeURIComponent(id)}`,
+    signal,
+    { method: "DELETE" },
+  );
 }
 
 // --------------------------------------------------------------------------- #

@@ -37,6 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from api.routes.overview import forget_todays_overview
 from api.routes.portfolio import _num, portfolio_identity
 from db.models import ManualFd
 from services import manual_fd as service
@@ -222,6 +223,9 @@ async def create_fd(
         start_date=body.start_date,
         maturity_date=body.maturity_date,
     )
+    # The AI overview's metrics are computed from these rows now (issue #55),
+    # so today's saved narrative is about a portfolio that no longer exists.
+    await forget_todays_overview(session, user_id)
     return _fd_json(fd, service.today_ist())
 
 
@@ -252,6 +256,7 @@ async def update_fd(
     fd = await service.update_fd(session, user_id, fd_id, changes)
     if fd is None:  # pragma: no cover - the row was there a statement ago
         raise HTTPException(status_code=404, detail="Unknown fixed deposit")
+    await forget_todays_overview(session, user_id)
     return _fd_json(fd, service.today_ist())
 
 
@@ -266,6 +271,7 @@ async def delete_fd(
         raise _no_database()
     if not await service.delete_fd(session, user_id, fd_id):
         raise HTTPException(status_code=404, detail="Unknown fixed deposit")
+    await forget_todays_overview(session, user_id)
 
 
 __all__ = ["NO_DATABASE_NOTE", "FdCreate", "FdPatch", "router"]

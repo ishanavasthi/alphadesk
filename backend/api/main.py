@@ -49,6 +49,7 @@ from api.routes.account import router as account_router  # noqa: E402
 from api.routes.goals import router as goals_router  # noqa: E402
 from api.routes.internal import router as internal_router  # noqa: E402
 from api.routes.manual_fd import router as manual_fd_router  # noqa: E402
+from api.routes.manual_investment import router as manual_investment_router  # noqa: E402
 from api.routes.exclusions import router as exclusions_router  # noqa: E402
 from api.routes.overview import router as overview_router  # noqa: E402
 from api.routes.portfolio import evict_connector  # noqa: E402
@@ -190,6 +191,11 @@ app.include_router(internal_router)
 # than fall back to memory: a deposit the user typed in is durable data or an
 # error. See `api/routes/manual_fd.py`.
 app.include_router(manual_fd_router)
+
+# /portfolio/manual-investments — the other user-supplied holdings (issue #55):
+# gold, unlisted equity, property, EPF elsewhere… whose value only the user can
+# state. Same posture as /portfolio/fds: durable or 503, 404 not 403.
+app.include_router(manual_investment_router)
 
 # /portfolio/exclusions — holdings the user leaves out of every figure (#65's
 # misreported FDs). Identity only; applied at read time to history, movers and

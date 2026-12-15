@@ -16,20 +16,18 @@ reader has just said is not real.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from api.routes.overview import _overview_key
+from api.routes.overview import forget_todays_overview
 from api.routes.portfolio import portfolio_identity
 from db.models import HoldingExclusion
 from portfolio.models import AssetType
 from services import exclusions as service
-from services import portfolio_cache
-from services.snapshots import attributed_day, optional_session
+from services.snapshots import optional_session
 
 router = APIRouter(prefix="/portfolio/exclusions", tags=["portfolio"])
 
@@ -90,11 +88,6 @@ def _exclusion_json(row: HoldingExclusion) -> dict[str, Any]:
     }
 
 
-async def _forget_todays_overview(session: AsyncSession, user_id: str) -> None:
-    day = attributed_day(datetime.now(timezone.utc))
-    await portfolio_cache.discard(session, user_id, _overview_key(day))
-
-
 @router.get("")
 async def list_exclusions(
     user_id: str = Depends(portfolio_identity),
@@ -126,7 +119,7 @@ async def create_exclusion(
         name=body.name,
     )
     if created:
-        await _forget_todays_overview(session, user_id)
+        await forget_todays_overview(session, user_id)
     else:
         response.status_code = 200
     return _exclusion_json(row)
@@ -143,7 +136,7 @@ async def delete_exclusion(
         raise _no_database()
     if not await service.restore(session, user_id, exclusion_id):
         raise HTTPException(status_code=404, detail="Unknown exclusion")
-    await _forget_todays_overview(session, user_id)
+    await forget_todays_overview(session, user_id)
 
 
 __all__ = ["NO_DATABASE_NOTE", "ExclusionCreate", "router"]
