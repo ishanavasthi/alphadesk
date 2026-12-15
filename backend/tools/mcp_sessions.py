@@ -45,6 +45,8 @@ import os
 import time
 from typing import Any, Optional
 
+import anyio
+import httpx
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
@@ -72,8 +74,55 @@ def _token_digest(token: Optional[str]) -> str:
     return hashlib.sha256((token or "").encode()).hexdigest()
 
 
+class _NoStandaloneStream(httpx.AsyncBaseTransport):
+    """Answers the client's optional standalone GET stream locally with a 405.
+
+    The streamable-HTTP spec lets a client open a GET SSE stream for
+    server-initiated messages; it is optional ("MAY"), and nothing here uses
+    server-initiated messages. On a long-lived session it is a liability: if the
+    server ends that stream normally the SDK reconnects about once a second for
+    the session's whole life. A 405 is what a server without the stream answers,
+    and the SDK stops after two tries — without any request leaving the process.
+    """
+
+    def __init__(self) -> None:
+        self._inner = httpx.AsyncHTTPTransport()
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(405, request=request)
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _client_factory(
+    headers: Optional[dict] = None,
+    timeout: Optional[httpx.Timeout] = None,
+    auth: Optional[httpx.Auth] = None,
+) -> httpx.AsyncClient:
+    """`mcp`'s default client (same redirects and timeouts), minus the GET stream."""
+    kwargs: dict[str, Any] = {
+        "follow_redirects": True,
+        "transport": _NoStandaloneStream(),
+        "timeout": timeout if timeout is not None else httpx.Timeout(30, read=300),
+    }
+    if headers is not None:
+        kwargs["headers"] = headers
+    if auth is not None:  # pragma: no cover - never passed here
+        kwargs["auth"] = auth
+    return httpx.AsyncClient(**kwargs)
+
+
 class _Session:
-    """One open MCP session, owned by its own task."""
+    """One open MCP session, owned by its own task.
+
+    Two ways to end it. **Retire** (a newer token, the pool cap, a dead-looking
+    session): no new calls are handed to it, and it closes once its in-flight
+    calls finish. **Close** (the user was evicted — unlink, relink, account
+    deletion): it ends now, and a call it was running is not retried.
+    """
 
     def __init__(self, url: str, token: Optional[str], owner: Optional[str]) -> None:
         self.url = url
@@ -84,16 +133,20 @@ class _Session:
         self.error: Optional[BaseException] = None
         self.ready = asyncio.Event()
         self.closed = False
+        self.evicted = False
+        self.retiring = False
         self.inflight = 0
         self.last_used = time.monotonic()
-        self._stop = asyncio.Event()
+        self._wake = asyncio.Event()
         self._listing: Optional[asyncio.Task] = None
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
         self.task = asyncio.create_task(self._run(), name="ind-money-mcp-session")
 
     async def _run(self) -> None:
         try:
-            async with streamablehttp_client(self.url, headers=self._headers) as (read, write, _):
+            async with streamablehttp_client(
+                self.url, headers=self._headers, httpx_client_factory=_client_factory
+            ) as (read, write, _):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     # The SDK lists the server's tools after a session's first
@@ -104,13 +157,17 @@ class _Session:
                     self._listing = asyncio.create_task(self._prefetch_tools(client))
                     self.client = client
                     self.ready.set()
-                    while not self._stop.is_set():
+                    while not self.evicted:
                         idle = time.monotonic() - self.last_used
-                        if self.inflight == 0 and idle >= IDLE_SECONDS:
+                        if self.inflight == 0 and (self.retiring or idle >= IDLE_SECONDS):
+                            # Unusable *before* the exit below awaits the DELETE,
+                            # so no call is handed a session that is closing.
+                            self.retiring = True
                             break
+                        self._wake.clear()
                         try:
                             await asyncio.wait_for(
-                                self._stop.wait(), timeout=max(0.5, IDLE_SECONDS - idle)
+                                self._wake.wait(), timeout=max(0.05, IDLE_SECONDS - idle)
                             )
                         except asyncio.TimeoutError:
                             pass
@@ -132,8 +189,20 @@ class _Session:
         except Exception:  # noqa: BLE001 - the SDK lists again on demand
             log.debug("MCP tools/list prefetch failed", exc_info=True)
 
+    def retire(self) -> None:
+        self.retiring = True
+        self._wake.set()
+
     def close(self) -> None:
-        self._stop.set()
+        self.evicted = True
+        self.retiring = True
+        self._wake.set()
+
+    def release(self) -> None:
+        self.inflight -= 1
+        self.last_used = time.monotonic()
+        if self.inflight == 0:
+            self._wake.set()
 
 
 _POOL: dict[tuple[str, Optional[str], str], _Session] = {}
@@ -153,7 +222,7 @@ def _usable(s: _Session) -> bool:
         loop = asyncio.get_running_loop()
     except RuntimeError:  # pragma: no cover - always called from a coroutine
         return False
-    return not s.closed and not s._stop.is_set() and s.loop is loop
+    return not s.closed and not s.retiring and s.loop is loop
 
 
 def _make_room() -> None:
@@ -162,7 +231,7 @@ def _make_room() -> None:
     idle = sorted((s for s in _POOL.values() if s.inflight == 0), key=lambda s: s.last_used)
     for s in idle[: max(1, len(_POOL) - POOL_MAX + 1)]:
         _POOL.pop(_key(s), None)
-        s.close()
+        s.retire()
 
 
 def _checkout(url: str, token: Optional[str], owner: Optional[str]) -> tuple[_Session, bool]:
@@ -172,7 +241,7 @@ def _checkout(url: str, token: Optional[str], owner: Optional[str]) -> tuple[_Se
     if s is not None and not _usable(s):
         _POOL.pop(key, None)
         if s.loop is asyncio.get_running_loop():
-            s.close()
+            s.retire()
         s = None
     reused = s is not None
     if s is None:
@@ -182,7 +251,7 @@ def _checkout(url: str, token: Optional[str], owner: Optional[str]) -> tuple[_Se
             if other.url == url and other.owner == owner and other_key != key:
                 _POOL.pop(other_key, None)
                 if other.loop is asyncio.get_running_loop():
-                    other.close()
+                    other.retire()
         _make_room()
         s = _Session(url, token, owner)
         _POOL[key] = s
@@ -197,7 +266,16 @@ def _session_gone(exc: BaseException) -> bool:
         code = getattr(exc.error, "code", None)
         message = (getattr(exc.error, "message", "") or "").lower()
         return code == CONNECTION_CLOSED or "session terminated" in message
-    return isinstance(exc, (ConnectionError, OSError))
+    return isinstance(
+        exc,
+        (
+            ConnectionError,
+            OSError,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+            anyio.EndOfStream,
+        ),
+    )
 
 
 async def call_tool(
@@ -211,13 +289,27 @@ async def call_tool(
             client = s.client
             if client is None:
                 raise s.error or ConnectionError("IND Money MCP session could not be opened")
-            return await client.call_tool(tool_name, args)
+            # Raced against the session itself: when a session is torn down
+            # under a call (eviction, a dead transport), the SDK cancels its
+            # reader and the pending request would otherwise wait forever.
+            call = asyncio.ensure_future(client.call_tool(tool_name, args))
+            try:
+                await asyncio.wait({call, s.task}, return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                call.cancel()
+                raise
+            if not call.done():
+                call.cancel()
+                raise s.error or ConnectionError("IND Money MCP session closed during the call")
+            return call.result()
         except Exception as exc:
             gone = s.closed or _session_gone(exc)
             if gone:
                 _forget(s)
-                s.close()
-            if gone and reused and attempt == 0:
+                s.retire()
+            # An evicted user's call is not retried: that would reopen a
+            # session for the user who was just unlinked or deleted.
+            if gone and reused and attempt == 0 and not s.evicted:
                 log.info("pooled MCP session was dead (%s); retrying on a fresh one", type(exc).__name__)
                 continue
             if isinstance(exc, McpError) and s.error is not None and s.error is not exc:
@@ -226,8 +318,7 @@ async def call_tool(
                 raise s.error from exc
             raise
         finally:
-            s.inflight -= 1
-            s.last_used = time.monotonic()
+            s.release()
     raise AssertionError("unreachable")  # pragma: no cover
 
 

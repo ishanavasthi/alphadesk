@@ -82,6 +82,11 @@ def server():
     def networth_snapshot() -> dict:
         return {"result": json.dumps({"total_networth": 1})}
 
+    @mcp.tool()
+    async def slow_snapshot() -> dict:
+        await asyncio.sleep(0.3)
+        return {"result": json.dumps({"total_networth": 2})}
+
     recorder = _Recorder(mcp.streamable_http_app())
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -119,9 +124,12 @@ async def _call(user: str, token: str):
 async def test_a_reused_session_costs_one_http_request_per_call(mcp_url):
     assert await _call("user-a", "token-a") == {"total_networth": 1}
     opened = len(mcp_url.requests)
-    # Session setup: initialize, initialized, the GET stream, the call and one
-    # tools/list — never more than the one-shot path's 6.
-    assert opened <= 5
+    # Session setup: initialize, initialized, the call and one tools/list —
+    # against the one-shot path's 6. The optional standalone GET stream is
+    # never opened (it is answered locally), so it cannot turn into a
+    # reconnect loop against the vendor on a long-lived session.
+    assert opened <= 4
+    assert not [r for r in mcp_url.requests if r[0] == "GET"]
     await _call("user-a", "token-a")
     await _call("user-a", "token-a")
     later = mcp_url.requests[opened:]
@@ -194,6 +202,50 @@ def _fail_once(real):
         return await real(*args, **kwargs)
 
     return call_tool
+
+
+async def test_an_idle_session_closes_itself_and_is_reopened(mcp_url, monkeypatch):
+    monkeypatch.setattr(mcp_sessions, "IDLE_SECONDS", 0.1)
+    await _call("user-a", "token-a")
+    await asyncio.sleep(0.5)
+    assert mcp_sessions.pool_size() == 0
+    assert await _call("user-a", "token-a") == {"total_networth": 1}
+    assert Counter(rpc for _, rpc, _ in mcp_url.requests)["initialize"] == 2
+
+
+async def test_calls_racing_an_idle_close_never_fail(mcp_url, monkeypatch):
+    """A session closing on idle is unusable before it starts closing."""
+    monkeypatch.setattr(mcp_sessions, "IDLE_SECONDS", 0.05)
+    for i in range(25):
+        assert await _call("user-a", "token-a") == {"total_networth": 1}
+        await asyncio.sleep(0.01 * (i % 8))
+
+
+async def _slow(user: str, token: str):
+    return await ind_money._call_mcp_tool("slow_snapshot", token=token, owner=user)
+
+
+async def test_a_new_token_lets_the_old_sessions_calls_finish(mcp_url):
+    await _call("user-a", "token-old")
+    in_flight = asyncio.ensure_future(_slow("user-a", "token-old"))
+    await asyncio.sleep(0.1)
+    assert await _call("user-a", "token-new") == {"total_networth": 1}
+    assert await in_flight == {"total_networth": 2}
+    await asyncio.sleep(0.3)
+    assert mcp_sessions.pool_size("user-a") == 1
+
+
+async def test_an_evicted_users_call_is_not_retried_into_a_new_session(mcp_url):
+    from api.routes.portfolio import evict_connector
+
+    await _call("user-a", "token-a")
+    in_flight = asyncio.ensure_future(_slow("user-a", "token-a"))
+    await asyncio.sleep(0.1)
+    evict_connector("user-a")
+    with pytest.raises(Exception):
+        await in_flight
+    assert mcp_sessions.pool_size("user-a") == 0
+    assert Counter(rpc for _, rpc, _ in mcp_url.requests)["initialize"] == 1
 
 
 async def test_the_kill_switch_restores_the_one_shot_path(mcp_url, monkeypatch):
