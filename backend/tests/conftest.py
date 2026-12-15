@@ -311,6 +311,7 @@ _ALL_TABLES = (
     "manual_fds",
     "manual_investments",
     "holding_exclusions",
+    "allocation_targets",
 )
 
 
