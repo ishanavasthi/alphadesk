@@ -80,7 +80,9 @@ export function LabTopBar() {
           title={
             waking
               ? "The backend is cold-starting — this can take up to a minute."
-              : (error ?? "Authenticate the backend with IND Money.")
+              : checking
+                ? "Confirming the backend still holds a valid IND Money session."
+                : (error ?? "Authenticate the backend with IND Money.")
           }
         >
           {busy || checking ? (
@@ -90,7 +92,13 @@ export function LabTopBar() {
           ) : (
             <KeyRound className="h-3.5 w-3.5" />
           )}
-          {waking ? "Waking backend…" : error ? "Connect failed — retry" : "Connect IND Money"}
+          {waking
+            ? "Waking backend…"
+            : checking
+              ? "Checking…"
+              : error
+                ? "Connect failed — retry"
+                : "Connect IND Money"}
         </Button>
       )}
       <a
