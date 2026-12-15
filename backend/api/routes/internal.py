@@ -1,4 +1,5 @@
-"""Machine-to-machine routes: the nightly snapshot trigger and the raw prune.
+"""Machine-to-machine routes: the nightly snapshot trigger, the AMFI fund ingest
+and the raw prune.
 
 These are **not** behind the C0 admin gate. Different caller, different secret,
 different failure mode: `/portfolio/*` is guarded so a human cannot read the
@@ -19,7 +20,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api.routes.portfolio import connector_factory as connector_factory_dep
 from portfolio.connectors import PortfolioConnector
 from services import portfolio_cache
+from services.amfi import fetch_nav_all, ingest_nav_all
 from services.snapshots import (
     RAW_RETENTION_DAYS,
     capture_all,
@@ -119,6 +121,16 @@ def _require_cron_secret(x_cron_secret: Optional[str] = Header(default=None)) ->
         )
 
 
+def nav_all_source() -> Callable[[], Awaitable[str]]:
+    """:func:`fetch_nav_all` itself, as a dependency.
+
+    Named rather than passed inline so a test can override it by function
+    identity in `app.dependency_overrides` (an anonymous lambda cannot be
+    looked up), the same pattern `connector_factory` uses for snapshots.
+    """
+    return fetch_nav_all
+
+
 router = APIRouter(
     prefix="/internal",
     tags=["internal"],
@@ -158,6 +170,36 @@ async def snapshot(
         report.users_captured,
         report.skipped,
         report.errors,
+    )
+    return report.as_dict()
+
+
+@router.post("/amfi-ingest")
+async def amfi_ingest(
+    session: Optional[AsyncSession] = Depends(optional_session),
+    # `fetch_nav_all` itself, as a dependency, so a test can substitute the
+    # network call without touching the parser or the database path.
+    fetch_nav_all_text: Callable[[], Awaitable[str]] = Depends(nav_all_source),
+) -> dict[str, Any]:
+    """Ingest AMFI's daily NAV file into `fund_reference` + `fund_nav`.
+
+    Idempotent by upsert, so a retry after a timeout is harmless. The file's
+    per-row date is authoritative (dead schemes carry years-old dates), and an
+    unknown category header is reported as `unmapped_categories` rather than
+    guessed into a bucket. See `services.amfi`.
+
+    Answers 200 with counts; a fetch failure is a 5xx the workflow retries,
+    because a run that could not read the file has nothing to report as done.
+    """
+    database = _require_database(session)
+    text = await fetch_nav_all_text()
+    report = await ingest_nav_all(text, database)
+    log.info(
+        "amfi ingest: rows=%d schemes=%d nav_points=%d unmapped=%d",
+        report.rows,
+        report.schemes,
+        report.nav_points,
+        len(report.unmapped_categories),
     )
     return report.as_dict()
 
