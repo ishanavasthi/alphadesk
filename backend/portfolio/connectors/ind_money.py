@@ -358,12 +358,22 @@ class IndMoneyConnector(PortfolioConnector):
         # A deliberate re-read may only join a read that was itself started as
         # one (Refresh fires summary and holdings together; both want the
         # post-click reading, and one call gives it to both).
-        if (
+        while (
             running is not None
             and running[0] is asyncio.get_running_loop()
             and (running[2] or not fresh)
         ):
-            payload, as_of = await asyncio.shield(running[1])
+            try:
+                payload, as_of = await asyncio.shield(running[1])
+            except asyncio.CancelledError:
+                # The caller that started the read was cancelled (its client
+                # went away). That is no answer for *this* caller: unless it is
+                # being cancelled itself, it reads on its own instead.
+                task = asyncio.current_task()
+                if not running[1].cancelled() or (task is not None and task.cancelling()):
+                    raise
+                running = self._inflight.get(key)
+                continue
             return copy.deepcopy(payload), as_of
         loop = asyncio.get_running_loop()
         future: asyncio.Future[tuple[dict, datetime]] = loop.create_future()
@@ -371,6 +381,9 @@ class IndMoneyConnector(PortfolioConnector):
         try:
             payload = await self._call(tool, arguments)
             as_of = self._clock()
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
         except BaseException as exc:
             if not future.done():
                 future.set_exception(exc)

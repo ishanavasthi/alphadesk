@@ -1017,6 +1017,39 @@ async def test_an_ordinary_read_in_flight_is_not_joined_by_a_re_read():
     assert len(transport.calls) == 2
 
 
+async def test_a_cancelled_leader_does_not_cancel_the_callers_that_joined_it():
+    """A request that goes away (client disconnect) must not take a joined read with it."""
+    transport = SlowTransport()
+    c = connector(transport)
+    leader = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    leader.cancel()
+    await asyncio.sleep(0)
+    transport.release.set()
+    snapshot = await asyncio.wait_for(joined, 5)
+    assert snapshot.net_worth is not None
+    assert leader.cancelled()
+    # The joined caller read on its own once the leader was gone.
+    assert len(transport.calls) == 2
+
+
+async def test_cancelling_a_joined_caller_still_cancels_it():
+    transport = SlowTransport()
+    c = connector(transport)
+    leader = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await joined
+    transport.release.set()
+    assert (await leader).net_worth is not None
+    assert len(transport.calls) == 1
+
+
 async def test_a_throttle_is_never_shared_after_the_fact():
     """§2.5: a throttle body is a passing condition; sharing it would make it sticky."""
     throttle = load("rate_limit_error__tool_scope.json")
