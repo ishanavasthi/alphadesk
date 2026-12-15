@@ -146,6 +146,24 @@ async def test_snapshot_carries_all_four_breakdowns():
 
 
 @pytest.mark.asyncio
+async def test_an_empty_sector_aggregate_is_carried_as_empty_not_invented():
+    """§2.1: the snapshot's `sector` array is mapped as-is.
+
+    The source can report no whole-portfolio sector rows while the
+    per-asset-type breakdown tool (a different call) has plenty (issue #79).
+    The connector's job is to carry that emptiness honestly: not an error, and
+    never a composition the source did not send.
+    """
+    payload = load("networth_snapshot.json")
+    payload["sector"] = []
+    snapshot = await connector(one_shot(payload)).fetch_snapshot(USER)
+    assert snapshot.by_sector == []
+    # One empty aggregate is not a failed snapshot: everything else is intact.
+    assert snapshot.by_asset_type
+    assert snapshot.net_worth > 0
+
+
+@pytest.mark.asyncio
 async def test_the_unenumerable_bucket_survives_as_unknown():
     """Q3: the snapshot reports a bucket the holdings enum does not accept. It
     must land in the totals, tagged UNKNOWN, with its original string intact."""

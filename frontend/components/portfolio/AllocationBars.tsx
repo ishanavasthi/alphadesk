@@ -1,5 +1,7 @@
 "use client";
 
+import type { ReactNode } from "react";
+
 import type { AllocationSlice } from "@/lib/api";
 import { inr, num, pct, shortLabel, typeLabel } from "./format";
 import { Badge } from "@/components/ui/adp";
@@ -52,10 +54,20 @@ export function AllocationBarsSkeleton({ rows = 5 }: { rows?: number }) {
 export function AllocationBars({
   slices,
   labelMode = "raw",
+  empty = "No buckets reported.",
 }: {
   slices: AllocationSlice[];
   /** `type` maps the source's asset-type enum to human labels. */
   labelMode?: "raw" | "type";
+  /**
+   * What to say when there is nothing to draw.
+   *
+   * The default is the neutral one, but a caller that *knows why* the list is
+   * empty owes the reader that reason: "No buckets reported." under a
+   * whole-portfolio heading reads as "you own nothing sectorable" even when a
+   * drill-down one click away has bars (issue #79).
+   */
+  empty?: ReactNode;
 }) {
   const rows = slices
     .map((slice) => ({ slice, value: num(slice.current_value) ?? 0 }))
@@ -63,7 +75,7 @@ export function AllocationBars({
   const max = rows.reduce((acc, row) => Math.max(acc, row.value), 0);
 
   if (!rows.length) {
-    return <div className="py-2 text-[13px] text-muted-foreground">No buckets reported.</div>;
+    return <div className="py-2 text-[13px] text-muted-foreground">{empty}</div>;
   }
 
   return (
