@@ -46,6 +46,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
 from api.routes.account import router as account_router  # noqa: E402
+from api.routes.goals import router as goals_router  # noqa: E402
 from api.routes.internal import router as internal_router  # noqa: E402
 from api.routes.manual_fd import router as manual_fd_router  # noqa: E402
 from api.routes.exclusions import router as exclusions_router  # noqa: E402
@@ -165,6 +166,12 @@ app.include_router(portfolio_router)
 # assumptions. Same identity as the rest of /portfolio/*, but it reads no source
 # and no database — the corpus comes in the body and the series goes out.
 app.include_router(projection_router)
+
+# POST /portfolio/goal (issue #58): a target, a year and an optional monthly
+# contribution, measured against the latest snapshot total. Same identity as
+# the rest of /portfolio/*; reuses the projection walk for its arithmetic and
+# degrades to `unknown` (never a 500) with no database or no history.
+app.include_router(goals_router)
 
 # The AI overview panel (card A1): POST /portfolio/overview streams the narrative
 # the multi-agent graph writes over Python-computed metrics. Same identity and

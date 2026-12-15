@@ -4,6 +4,7 @@ import { AiOverview } from "@/components/portfolio/AiOverview";
 import { AllocationBars, AllocationBarsSkeleton } from "@/components/portfolio/AllocationBars";
 import { CapStrip } from "@/components/portfolio/CapStrip";
 import { Greeting } from "@/components/portfolio/Greeting";
+import { Goal } from "@/components/portfolio/Goal";
 import { ManualFds } from "@/components/portfolio/ManualFds";
 import { NetWorthTrend } from "@/components/portfolio/NetWorthTrend";
 import { Projection } from "@/components/portfolio/Projection";
@@ -112,6 +113,14 @@ export default function PortfolioOverviewPage() {
         <Projection
           corpus={num(adjusted.summary.current_value) ?? num(adjusted.summary.net_worth)}
         />
+      </div>
+
+      {/* The same walk pointed at a target and a year instead of a horizon:
+          the projection says what the assumptions produce, this says what a
+          goal needs. Its corpus is the latest snapshot total, dated on the
+          card, and it says `unknown` rather than planning from nothing. */}
+      <div className="mt-4">
+        <Goal />
       </div>
 
       {/* Below the movers, per card B10: everything above this line is the
