@@ -4,7 +4,9 @@ import { test } from "node:test";
 
 import {
   CAPTURE_CRONS,
-  PRUNE_CRON,
+  CRON_WALL_BUDGET_SECONDS,
+  PRUNE_MARGIN_SECONDS,
+  PRUNE_TIMEOUT_SECONDS,
   TRIGGER_ATTEMPTS,
   TRIGGER_BACKOFF_SECONDS,
   TRIGGER_TIMEOUT_SECONDS,
@@ -15,22 +17,26 @@ import {
 
 const ENV = { BACKEND_URL: "https://backend.example/", CRON_SECRET: "s3cret" };
 const [PRIMARY, RETRY] = CAPTURE_CRONS;
+const PRUNE_URL = "https://backend.example/internal/prune?days=90";
+const isPrune = (c) => c.url.includes("/internal/prune");
 
-/** A fake world: virtual clock, recorded sleeps and requests, scripted replies. */
+/** A fake world: virtual clock, recorded sleeps, logs and requests, scripted replies. */
 function world(script) {
   let now = 0;
   const calls = [];
   const sleeps = [];
+  const logs = [];
   return {
     calls,
     sleeps,
+    logs,
     deps: {
       now: () => now,
       sleep: async (s) => {
         sleeps.push(s);
         now += s * 1000;
       },
-      log: () => {},
+      log: (...args) => logs.push(args.join(" ")),
       fetch: async (url, init = {}) => {
         const call = { url, method: init.method ?? "GET", headers: init.headers ?? {}, signal: init.signal };
         calls.push(call);
@@ -58,15 +64,92 @@ test("primary capture: wakes the backend, then POSTs with the secret", async () 
   assert.ok(w.calls[1].signal, "every request carries a timeout signal");
 });
 
-test("the retry cron does the same capture", async () => {
+test("the primary cron never prunes", async () => {
   const w = world((c) => (isWake(c) ? { status: 200 } : { status: 200, body: ok }));
+  const result = await runScheduled(PRIMARY, ENV, w.deps);
+  assert.equal(result.cleanup, undefined);
+  assert.ok(!w.calls.some(isPrune), "the 23:45 run leaves retention to the 01:00 run");
+});
+
+test("the retry cron captures too", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 0, days: 90 } };
+    return { status: 200, body: ok };
+  });
   assert.equal((await runScheduled(RETRY, ENV, w.deps)).kind, "capture");
+});
+
+test("the retry runs the cleanup after a successful capture", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 12, days: 90 } };
+    return { status: 200, body: ok };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+
+  assert.equal(result.cleanup.skipped, false);
+  assert.equal(result.cleanup.result.deleted, 12);
+  assert.deepEqual(
+    w.calls.map((c) => c.url),
+    ["https://backend.example/", "https://backend.example/internal/snapshot", PRUNE_URL],
+    "snapshot first, then the prune",
+  );
+  assert.equal(w.calls[2].method, "POST");
+  assert.equal(w.calls[2].headers["x-cron-secret"], "s3cret");
+});
+
+test("the cleanup also runs after a no-op capture", async () => {
+  const noop = { ...ok, users_captured: 0, skipped: 5 };
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 0, days: 90 } };
+    return { status: 200, body: noop };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+
+  assert.equal(result.captured, 0);
+  assert.equal(result.cleanup.skipped, false);
+  assert.ok(w.calls.some(isPrune), "a no-op capture still cleans up");
+});
+
+test("the cleanup is skipped and logged when the 15-minute budget is short", async () => {
+  // 800 s of the 900 s invocation are gone by the time the capture finishes;
+  // the prune (120 s + margin) no longer fits.
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200, advance: 800 };
+    return { status: 200, body: ok };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+
+  assert.equal(result.cleanup.skipped, true);
+  assert.ok(!w.calls.some(isPrune), "no prune is attempted");
+  assert.ok(w.logs.some((line) => /prune skipped/.test(line)), "the skip is logged");
+});
+
+test("a failed cleanup fails the run with a cleanup-specific message", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 500 };
+    return { status: 200, body: ok };
+  });
+  await assert.rejects(
+    runScheduled(RETRY, ENV, w.deps),
+    /Cleanup \(prune\) failed after the snapshot succeeded: Prune failed \(500\)/,
+  );
+});
+
+test("a failed capture is reported as a snapshot failure, not a cleanup one", async () => {
+  const w = world((c) => (isWake(c) ? { status: 200 } : { status: 401 }));
+  await assert.rejects(runScheduled(RETRY, ENV, w.deps), /Rejected \(401\)/);
+  assert.ok(!w.calls.some(isPrune), "the cleanup never runs after a failed capture");
 });
 
 test("a sleeping Space is polled until it answers 200", async () => {
   let wakes = 0;
   const w = world((c) => {
     if (isWake(c)) return { status: ++wakes < 3 ? 503 : 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 0 } };
     return { status: 200, body: ok };
   });
   await runScheduled(PRIMARY, ENV, w.deps);
@@ -125,20 +208,6 @@ test("network errors are retried, then the run fails after the last attempt", as
   assert.deepEqual(w.sleeps, TRIGGER_BACKOFF_SECONDS);
 });
 
-test("the Sunday prune cron prunes and does not capture", async () => {
-  const w = world((c) => (isWake(c) ? { status: 200 } : { status: 200, body: { deleted: 12 } }));
-  const result = await runScheduled(PRUNE_CRON, ENV, w.deps);
-  assert.equal(result.kind, "prune");
-  assert.equal(w.calls[1].url, "https://backend.example/internal/prune?days=90");
-  assert.equal(w.calls[1].method, "POST");
-  assert.ok(!w.calls.some((c) => c.url.endsWith("/internal/snapshot")));
-});
-
-test("a failed prune fails the run", async () => {
-  const w = world((c) => (isWake(c) ? { status: 200 } : { status: 500 }));
-  await assert.rejects(runScheduled(PRUNE_CRON, ENV, w.deps), /Prune failed \(500\)/);
-});
-
 test("an unknown cron does nothing and says so", async () => {
   const w = world(() => ({ status: 200 }));
   await assert.rejects(runScheduled("0 0 * * *", ENV, w.deps), /Unknown cron/);
@@ -154,12 +223,18 @@ test("missing configuration fails before any request", async () => {
 });
 
 test("worst case fits Cloudflare's 15-minute cron wall-time limit", () => {
-  const worst =
+  const worstCapture =
     WAKE_BUDGET_SECONDS +
     WAKE_FETCH_TIMEOUT_SECONDS + // one wake request may overrun the deadline
     TRIGGER_ATTEMPTS * TRIGGER_TIMEOUT_SECONDS +
     TRIGGER_BACKOFF_SECONDS.reduce((a, b) => a + b, 0);
-  assert.ok(worst < 15 * 60 - 30, `worst case ${worst}s leaves under 30 s of headroom`);
+  assert.ok(
+    worstCapture < CRON_WALL_BUDGET_SECONDS - 30,
+    `worst case ${worstCapture}s leaves under 30 s of headroom`,
+  );
+  // A worst-case capture leaves too little for the prune, so the budget check
+  // is what keeps retry + cleanup inside the limit: it must skip there.
+  assert.ok(worstCapture + PRUNE_TIMEOUT_SECONDS + PRUNE_MARGIN_SECONDS > CRON_WALL_BUDGET_SECONDS);
 });
 
 test("wrangler.jsonc schedules exactly the crons the code handles", async () => {
@@ -168,7 +243,7 @@ test("wrangler.jsonc schedules exactly the crons the code handles", async () => 
   // Strip // comments that are not inside a string.
   const json = raw.replace(/("(?:[^"\\]|\\.)*")|\/\/[^\n]*/g, (m, str) => str ?? "");
   const crons = JSON.parse(json).triggers.crons;
-  assert.deepEqual([...crons].sort(), [...CAPTURE_CRONS, PRUNE_CRON].sort());
+  assert.deepEqual([...crons].sort(), [...CAPTURE_CRONS].sort());
   for (const c of crons) {
     assert.doesNotMatch(c.split(" ")[4], /^0$/, "Cloudflare rejects weekday 0 (1 = Sunday)");
   }

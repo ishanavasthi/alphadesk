@@ -58,7 +58,7 @@ on:
   schedule:
     - cron: "15 18 * * *"    # 23:45 IST — primary
     - cron: "30 19 * * *"    # 01:00 IST — retry (same attributed day)
-    - cron: "45 19 * * 0"    # Sunday — prune old raw payloads
+    - cron: "45 19 * * 0"    # Sunday — prune old raw payloads (backup; the Worker prunes nightly, #96)
   workflow_dispatch:
     inputs:
       prune:
