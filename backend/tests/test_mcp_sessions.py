@@ -255,3 +255,21 @@ async def test_the_kill_switch_restores_the_one_shot_path(mcp_url, monkeypatch):
     counts = Counter(rpc for _, rpc, _ in mcp_url.requests)
     assert counts["initialize"] == 2 and counts["tools/call"] == 2
     assert mcp_sessions.pool_size() == 0
+
+
+def test_app_shutdown_closes_pooled_sessions(monkeypatch) -> None:
+    """The app lifespan hands every pooled MCP session to `aclose_all` on shutdown."""
+    from fastapi.testclient import TestClient
+
+    import api.main as main
+    from tools import mcp_sessions
+
+    calls: list[bool] = []
+
+    async def fake_aclose_all(timeout: float = 5.0) -> None:
+        calls.append(True)
+
+    monkeypatch.setattr(mcp_sessions, "aclose_all", fake_aclose_all)
+    with TestClient(main.app):
+        assert calls == []
+    assert calls == [True]
