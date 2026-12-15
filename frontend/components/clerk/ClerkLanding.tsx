@@ -2,12 +2,11 @@
 
 import { useUser } from "@clerk/nextjs";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, type ReactNode } from "react";
 
 import { useIndMoney } from "@/components/AuthProvider";
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 import { ConnectGate } from "@/components/portfolio/states";
-import { startAuthLogin } from "@/lib/api";
 
 /**
  * The landing route's auth-aware branch (card U1), rendered only with the flag
@@ -58,20 +57,11 @@ export function ClerkLanding({ children }: { children: ReactNode }) {
 }
 
 function ConnectGateBranch() {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const { begin: beginConsent, dialog: consentDialog } = useLinkConsent();
 
-  const runConnect = useCallback(async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      const url = await startAuthLogin();
-      window.location.href = url;
-    } catch (err) {
-      setError((err as Error).message);
-      setBusy(false);
-    }
+  // The OAuth URL is prefetched by the consent screen; agreeing navigates to it.
+  const runConnect = useCallback((url: string) => {
+    window.location.href = url;
   }, []);
 
   // Consent-at-link-time (card L1): the gate button opens the consent screen,
@@ -80,7 +70,7 @@ function ConnectGateBranch() {
 
   return (
     <div className="mx-auto max-w-[1120px] px-4 sm:px-6">
-      <ConnectGate onConnect={connect} busy={busy} error={error} />
+      <ConnectGate onConnect={connect} />
       {consentDialog}
     </div>
   );
