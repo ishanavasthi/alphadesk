@@ -61,6 +61,62 @@ export async function sessionToken(): Promise<string | null> {
 }
 
 /**
+ * What Clerk currently knows about the visitor, mirrored into plain modules.
+ *
+ * Issue #78: the portfolio provider used to fetch the moment it mounted, while
+ * Clerk was still hydrating and `sessionToken()` had to answer `null` — the
+ * backend's `401` then wiped the instant-paint memory. Knowing *whether the
+ * identity question has an answer yet* is what lets it wait instead of asking
+ * too early. `null` means "no Clerk in this build" (flag off, tests), which is
+ * not the same as "signed out": it is "there is no identity to wait for".
+ */
+export interface IdentitySnapshot {
+  /** Clerk has finished loading and can answer the rest of this. */
+  isLoaded: boolean;
+  isSignedIn: boolean;
+  userId: string | null;
+}
+
+let identity: IdentitySnapshot | null = null;
+const identityListeners = new Set<() => void>();
+
+/**
+ * Publish Clerk's current answer (or `null` when there is no Clerk bridge).
+ *
+ * Called from `ClerkIdentityProvider`, which is the only place `useAuth`
+ * exists. A snapshot equal to the one already held is dropped rather than
+ * replaced: subscribers compare by reference, and a new object with the same
+ * values would abort and restart the portfolio load for nothing.
+ */
+export function setIdentitySnapshot(next: IdentitySnapshot | null): void {
+  if (
+    identity === next ||
+    (identity !== null &&
+      next !== null &&
+      identity.isLoaded === next.isLoaded &&
+      identity.isSignedIn === next.isSignedIn &&
+      identity.userId === next.userId)
+  ) {
+    return;
+  }
+  identity = next;
+  for (const listener of identityListeners) listener();
+}
+
+/** The latest snapshot. Stable between changes, as `useSyncExternalStore` needs. */
+export function getIdentitySnapshot(): IdentitySnapshot | null {
+  return identity;
+}
+
+/** Subscribe to identity changes. Returns the unsubscribe function. */
+export function subscribeIdentity(listener: () => void): () => void {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
+}
+
+/**
  * `init.headers` plus `Authorization: Bearer <token>` when there is a session.
  *
  * Returns the input untouched when the flag is off or nobody is signed in, so a

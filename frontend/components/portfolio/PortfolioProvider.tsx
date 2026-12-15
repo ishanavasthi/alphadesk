@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -34,7 +35,12 @@ import {
   type PortfolioHolding,
   type PortfolioSummary,
 } from "@/lib/api";
-import { AUTH_ENABLED } from "@/lib/auth";
+import {
+  AUTH_ENABLED,
+  getIdentitySnapshot,
+  sessionToken,
+  subscribeIdentity,
+} from "@/lib/auth";
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 import { toTrendPoints, type TrendPoint } from "@/components/portfolio/NetWorthTrend";
 import type { CaptureState } from "@/components/portfolio/PortfolioTopBar";
@@ -48,6 +54,7 @@ import { toggleAmountsHidden, useAmountsHidden } from "@/components/portfolio/pr
 import {
   ConnectGate,
   LockedState,
+  PortfolioLoadingState,
   SourceErrorState,
   UnauthorizedState,
 } from "@/components/portfolio/states";
@@ -141,14 +148,41 @@ interface LastKnown {
 let lastKnown: LastKnown | null = null;
 
 /**
+ * Whose reading `lastKnown` is, as Clerk last reported it (issue #78).
+ *
+ * Kept beside the memory rather than inside it because it is not part of the
+ * paint: it is the guard that decides whether the paint is still this reader's
+ * to see. `null` means the load that filled the memory ran before identity was
+ * known, which is not a confirmed change and must not reset anything.
+ */
+let lastUserId: string | null = null;
+
+/**
  * Forget the instant-paint store.
  *
- * Called when a gate answers (there is nothing this reader may see), and by
- * tests that render the provider more than once in a file — a module-level
- * cache would otherwise let one test's portfolio paint inside the next one's.
+ * Called when a gate answers (there is nothing this reader may see), when a
+ * confirmed user change makes the memory somebody else's, and by tests that
+ * render the provider more than once in a file — a module-level cache would
+ * otherwise let one test's portfolio paint inside the next one's.
  */
 export function resetPortfolioMemory(): void {
   lastKnown = null;
+  lastUserId = null;
+}
+
+/**
+ * The remembered reading, if it is still this visitor's to see.
+ *
+ * The guards in the load effect are authoritative, but they run after the
+ * first paint. This keeps a signed-out (or different-user) remount from even
+ * seeding its state with the previous session's numbers, so there is no frame
+ * in which they could show.
+ */
+function visibleMemory(): LastKnown | null {
+  const who = getIdentitySnapshot();
+  if (who !== null && who.isLoaded && !who.isSignedIn) return null;
+  if (who?.userId && lastUserId && who.userId !== lastUserId) return null;
+  return lastKnown;
 }
 
 type Phase = "loading" | "ready" | "locked" | "unauthorized" | "connect" | "error";
@@ -191,6 +225,12 @@ export interface PortfolioContextValue {
   buckets: Bucket[];
   holdings: PortfolioHolding[];
   loadingHoldings: boolean;
+  /**
+   * A load is in flight while the last reading is still painted: the values on
+   * screen are real, but may be about to change. Distinct from the initial
+   * read, which has nothing to paint and renders the shell's skeleton instead.
+   */
+  revalidating: boolean;
   throttle: number | null;
   refresh: () => void;
   cooldown: number;
@@ -284,19 +324,22 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   // The instant paint: a remount starts from the last successful load rather
   // than from nothing. The revalidation in the effect below is what keeps that
   // honest — this is a head start, not a substitute for reading the source.
+  // Read through `visibleMemory` so a session that already ended paints nothing.
+  const seed = visibleMemory();
   const [phase, setPhase] = useState<Phase>(
-    AUTH_ENABLED && lastKnown ? "ready" : "loading",
+    AUTH_ENABLED && seed ? "ready" : "loading",
   );
   const [errorMessage, setErrorMessage] = useState("");
   const [summary, setSummary] = useState<PortfolioSummary | null>(
-    lastKnown?.summary ?? null,
+    seed?.summary ?? null,
   );
-  const [history, setHistory] = useState<TrendPoint[]>(lastKnown?.history ?? []);
+  const [history, setHistory] = useState<TrendPoint[]>(seed?.history ?? []);
   const [lastCapturedAt, setLastCapturedAt] = useState<string | null>(
-    lastKnown?.lastCapturedAt ?? null,
+    seed?.lastCapturedAt ?? null,
   );
-  const [buckets, setBuckets] = useState<Bucket[]>(lastKnown?.buckets ?? []);
+  const [buckets, setBuckets] = useState<Bucket[]>(seed?.buckets ?? []);
   const [loadingHoldings, setLoadingHoldings] = useState(false);
+  const [revalidating, setRevalidating] = useState(false);
   const [throttle, setThrottle] = useState<number | null>(null);
   // `fresh` is the Refresh button: it bypasses the backend cache and always
   // re-walks, so it is part of the reload identity rather than a separate ref.
@@ -391,6 +434,15 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     );
   }, []);
 
+  // Who Clerk says this is, where a plain module can see it (issue #78).
+  // `null` means there is no Clerk bridge in this build (flag off, tests):
+  // nothing to wait for, and nothing to gate on.
+  const identity = useSyncExternalStore(
+    subscribeIdentity,
+    getIdentitySnapshot,
+    getIdentitySnapshot,
+  );
+
   useEffect(() => {
     // Flag off there is no credential this build can send, so it is locked.
     // Flag on, a signed-out visitor is a normal state the backend answers 401
@@ -401,6 +453,32 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const who = identity;
+    const identityResolved = who === null || who.isLoaded;
+
+    // A confirmed sign-out is a gate, not a wait: a signed-out tab must never
+    // keep showing the previous session's holdings (pinned by the instant-paint
+    // tests). Checked before anything can paint past it.
+    if (who !== null && who.isLoaded && !who.isSignedIn) {
+      resetPortfolioMemory();
+      setRevalidating(false);
+      setPhase("unauthorized");
+      return;
+    }
+    // A different person's reading is not this person's to paint. Only a
+    // *confirmed* change resets: a userId that is merely not known yet does not,
+    // or the sign-in itself would throw away the memory it is meant to reuse.
+    if (who?.userId && lastUserId && who.userId !== lastUserId) {
+      resetPortfolioMemory();
+    }
+    // Clerk has not said who this is yet. Keep whatever memory painted (the
+    // state initialisers already seeded it) and send no request that could only
+    // go out tokenless. Identity is a dependency, so this re-runs when it lands.
+    if (!identityResolved) {
+      setRevalidating(false);
+      return;
+    }
+
     setCooldown(REFRESH_COOLDOWN_S);
     const controller = new AbortController();
     aborter.current?.abort();
@@ -408,6 +486,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     const { signal } = controller;
     // Refresh is a deliberate re-read, so it never paints from memory.
     const memory = reload.fresh ? null : lastKnown;
+    // A load with a real reading still on screen is a revalidation, not an
+    // initial read: the values stay up and only the "updating" cue changes.
+    setRevalidating(memory !== null);
 
     const run = async () => {
       setThrottle(null);
@@ -475,8 +556,20 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           resetPortfolioMemory();
           setPhase("locked");
         } else if (failure.code === "unauthorized") {
-          resetPortfolioMemory();
-          setPhase("unauthorized");
+          // Issue #78: a 401 is only a statement about the reader when the
+          // request actually carried a token. Pre-token (Clerk still
+          // hydrating, the token getter not registered yet) it says nothing
+          // about them: keep the memory and wait for identity, which is a
+          // dependency, instead of wiping a portfolio that was just on screen.
+          const token = await sessionToken();
+          if (signal.aborted) return;
+          if (token === null) {
+            if (lastKnown !== null) setPhase("ready");
+            // No memory: stay on the skeleton; the identity re-run retries.
+          } else {
+            resetPortfolioMemory();
+            setPhase("unauthorized");
+          }
         } else if (failure.code === "not_linked") {
           resetPortfolioMemory();
           setPhase("connect");
@@ -484,6 +577,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           setErrorMessage(failure.message || "The portfolio source could not be read.");
           setPhase("error");
         }
+        setRevalidating(false);
         return;
       }
       snapshot = summaryOutcome.value;
@@ -535,6 +629,10 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         lastCapturedAt: capturedAt,
         fetchedAt: Date.now(),
       };
+      // Remember whose reading this is, so the next identity check can tell a
+      // same-user return from a different person using the same tab.
+      lastUserId = who?.userId ?? null;
+      setRevalidating(false);
     };
 
     void run();
@@ -542,7 +640,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       controller.abort();
       sectorAborter.current?.abort();
     };
-  }, [reload]);
+    // Identity is a dependency on purpose: a pre-token 401 cannot retry itself,
+    // and this is the only thing that changes when the token becomes available.
+  }, [reload, identity]);
 
   /**
    * Re-read the manual FD list (card B10).
@@ -934,6 +1034,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
             buckets,
             holdings,
             loadingHoldings,
+            revalidating,
             throttle,
             refresh,
             cooldown,
@@ -983,6 +1084,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       buckets,
       holdings,
       loadingHoldings,
+      revalidating,
       throttle,
       refresh,
       cooldown,
@@ -1035,11 +1137,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   }
   if (phase === "error") return <SourceErrorState message={errorMessage} onRetry={refresh} />;
   if (phase === "loading" || !value) {
-    return (
-      <div className="pt-24 text-center text-[13px] text-muted-foreground">
-        Reading your portfolio…
-      </div>
-    );
+    // Never the bare centered line again: the shell stays shaped around a
+    // skeleton while the first read is in flight (issue #78, phase 2).
+    return <PortfolioLoadingState />;
   }
 
   return <PortfolioContext.Provider value={value}>{children}</PortfolioContext.Provider>;

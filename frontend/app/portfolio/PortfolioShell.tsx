@@ -6,13 +6,7 @@ import { AppNav } from "@/components/shell/AppNav";
 import { PortfolioTopBar } from "@/components/portfolio/PortfolioTopBar";
 import { RecaptureDialog } from "@/components/portfolio/RecaptureDialog";
 import { usePortfolio } from "@/components/portfolio/PortfolioProvider";
-
-/** The dashboard's own pages, in the order they are offered. */
-const PAGE_LINKS = [
-  { href: "/portfolio", label: "Overview", exact: true },
-  { href: "/portfolio/holdings", label: "Holdings" },
-  { href: "/portfolio/performance", label: "Performance" },
-];
+import { PORTFOLIO_PAGE_LINKS } from "@/components/portfolio/pageLinks";
 
 /**
  * The chrome every `/portfolio` page shares.
@@ -28,6 +22,7 @@ export function PortfolioShell({ children }: { children: ReactNode }) {
     demo,
     refresh,
     loadingHoldings,
+    revalidating,
     cooldown,
     capture,
     captureState,
@@ -43,6 +38,7 @@ export function PortfolioShell({ children }: { children: ReactNode }) {
         demo={demo}
         onRefresh={refresh}
         refreshing={loadingHoldings}
+        updating={revalidating}
         cooldown={cooldown}
         onCapture={() => void capture()}
         captureState={captureState}
@@ -55,7 +51,7 @@ export function PortfolioShell({ children }: { children: ReactNode }) {
 
       {/* The surface's own tabs, below the product-level nav in the bar above:
           one dashboard, three views of it. */}
-      <AppNav links={PAGE_LINKS} className="mb-5 text-[13px]" />
+      <AppNav links={PORTFOLIO_PAGE_LINKS} className="mb-5 text-[13px]" />
 
       {children}
     </>

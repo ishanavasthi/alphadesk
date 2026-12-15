@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 /**
  * The instant paint and its revalidation (issue #15).
@@ -55,6 +55,7 @@ import {
   getPortfolioHoldingsAll,
   getPortfolioSummary,
 } from "@/lib/api";
+import { setIdentitySnapshot, setSessionTokenGetter } from "@/lib/auth";
 
 const slice = (label: string, assetType: string, value: string) => ({
   label,
@@ -93,11 +94,14 @@ const FIRST = summaryAt("2026-08-16T09:30:00+00:00", "1000000.0");
 
 /** What the provider is holding, printed so the DOM can be asserted on. */
 function Probe() {
-  const { summary, buckets, loadingHoldings } = usePortfolio();
+  const { summary, buckets, loadingHoldings, revalidating, refresh } = usePortfolio();
   return (
     <div>
       worth:{summary.net_worth} buckets:{buckets.length}{" "}
-      {loadingHoldings ? "walking" : "idle"}
+      {loadingHoldings ? "walking" : "idle"} {revalidating ? "updating" : "settled"}
+      <button type="button" onClick={refresh}>
+        refresh
+      </button>
     </div>
   );
 }
@@ -118,6 +122,10 @@ async function loadOnce() {
 
 beforeEach(() => {
   resetPortfolioMemory();
+  // Identity is module state too: a case that signs a user in must not leak
+  // into the next one. `null` is "no Clerk bridge", the default in these tests.
+  setIdentitySnapshot(null);
+  setSessionTokenGetter(null);
   vi.mocked(getPortfolioSummary).mockResolvedValue(FIRST as never);
   vi.mocked(getPortfolioHistory).mockResolvedValue({
     points: [],
@@ -190,5 +198,127 @@ describe("instant paint from the last known load", () => {
     vi.mocked(getPortfolioSummary).mockReturnValue(new Promise(() => {}) as never);
     mount();
     expect(screen.getByText("Reading your portfolio…")).toBeTruthy();
+  });
+});
+
+/**
+ * The cold-load fixes (issue #78).
+ *
+ * A sign-out/sign-in round trip is a full page load, so module memory is gone.
+ * What must not happen is that the *auth race* makes it worse: a fetch fired
+ * before Clerk can mint a token used to get a 401 that wiped the memory and
+ * retried nothing. These pin the three properties the fix is built on.
+ */
+describe("identity-aware cold load (issue #78)", () => {
+  it("keeps the remembered portfolio when a pre-token 401 arrives", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    (await loadOnce()).unmount();
+
+    // Clerk is loaded but cannot mint a token yet (the bridge effect that
+    // registers the getter has not run), so the read goes out unauthenticated
+    // and the backend answers 401. The read is held open so the assertion can
+    // see the revalidating state before the 401 lands.
+    setSessionTokenGetter(async () => null);
+    let rejectSummary: (err: unknown) => void = () => {};
+    vi.mocked(getPortfolioSummary).mockReturnValueOnce(
+      new Promise((_, reject) => {
+        rejectSummary = reject;
+      }) as never,
+    );
+
+    const view = mount();
+    await waitFor(() => expect(screen.getByText(/updating/)).toBeTruthy());
+    await act(async () => {
+      rejectSummary(new PortfolioError(401, "unauthorized", "Not signed in."));
+    });
+    await waitFor(() => expect(screen.getByText(/settled/)).toBeTruthy());
+
+    // The 401 did not replace the dashboard with the gate...
+    expect(screen.queryByText("Not signed in")).toBeNull();
+    expect(screen.getByText(/worth:1000000.0/)).toBeTruthy();
+    view.unmount();
+
+    // ...and it did not wipe the memory either: the next mount paints it.
+    vi.mocked(getPortfolioSummary).mockReturnValue(new Promise(() => {}) as never);
+    mount();
+    expect(screen.getByText(/worth:1000000.0/)).toBeTruthy();
+  });
+
+  it("waits for identity and retries once the token arrives", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    (await loadOnce()).unmount();
+
+    // A remount while Clerk is still hydrating: no identity answer, no token.
+    setIdentitySnapshot({ isLoaded: false, isSignedIn: false, userId: null });
+    setSessionTokenGetter(async () => null);
+    vi.mocked(getPortfolioSummary).mockClear();
+
+    mount();
+    // Nothing was asked of the backend on a guess...
+    expect(vi.mocked(getPortfolioSummary)).not.toHaveBeenCalled();
+    // ...and the remembered values are already on screen while we wait.
+    expect(screen.getByText(/worth:1000000.0/)).toBeTruthy();
+
+    // Clerk lands. The same effect re-runs, now with a token, and reads.
+    setSessionTokenGetter(async () => "session-token");
+    await act(async () => {
+      setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    });
+
+    await waitFor(() =>
+      expect(vi.mocked(getPortfolioSummary)).toHaveBeenCalledTimes(1),
+    );
+    // Let the retried load finish before the test ends.
+    await waitFor(() => expect(screen.getByText(/settled/)).toBeTruthy());
+  });
+
+  it("gates on a confirmed sign-out without asking the backend", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    (await loadOnce()).unmount();
+
+    vi.mocked(getPortfolioSummary).mockClear();
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: false, userId: null });
+    mount();
+
+    await waitFor(() => expect(screen.getByText("Not signed in")).toBeTruthy());
+    // No request that could only fail: identity already answered.
+    expect(vi.mocked(getPortfolioSummary)).not.toHaveBeenCalled();
+    expect(screen.queryByText(/worth:1000000.0/)).toBeNull();
+  });
+
+  it("keeps the shell around the first-load skeleton", async () => {
+    vi.mocked(getPortfolioSummary).mockReturnValue(new Promise(() => {}) as never);
+    mount();
+
+    // Not the bare centered line: the tabs and the status are both there.
+    expect(screen.getByRole("link", { name: "Holdings" })).toBeTruthy();
+    expect(screen.getByText("Reading your portfolio…")).toBeTruthy();
+  });
+
+  it("never sends fresh=1 on a remount", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    (await loadOnce()).unmount();
+
+    await act(async () => {
+      mount();
+    });
+    await waitFor(() => expect(screen.getByText(/settled/)).toBeTruthy());
+
+    // A return to the surface re-reads normally; only Refresh bypasses the
+    // backend's cache. And an unchanged `as_of` skips the holdings walk.
+    const summaryCalls = vi.mocked(getPortfolioSummary).mock.calls;
+    expect(summaryCalls).toHaveLength(2);
+    expect(summaryCalls[1][1]).toBe(false);
+    expect(vi.mocked(getPortfolioHoldingsAll)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(getPortfolioHoldingsAll).mock.calls[0][1]).toBe(false);
+
+    // The one action that may ask for `fresh=1` still does.
+    fireEvent.click(screen.getByRole("button", { name: "refresh" }));
+    await waitFor(() =>
+      expect(vi.mocked(getPortfolioSummary).mock.calls.length).toBe(3),
+    );
+    expect(vi.mocked(getPortfolioSummary).mock.calls[2][1]).toBe(true);
+    // Let the deliberate re-read finish before the test ends.
+    await waitFor(() => expect(screen.getByText(/settled/)).toBeTruthy());
   });
 });

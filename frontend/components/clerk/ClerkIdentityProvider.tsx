@@ -3,7 +3,7 @@
 import { ClerkProvider, useAuth } from "@clerk/nextjs";
 import { useEffect, type ReactNode } from "react";
 
-import { setSessionTokenGetter } from "@/lib/auth";
+import { setIdentitySnapshot, setSessionTokenGetter } from "@/lib/auth";
 
 /**
  * `<ClerkProvider>` plus the bridge that lets `lib/api.ts` mint session tokens.
@@ -20,18 +20,40 @@ import { setSessionTokenGetter } from "@/lib/auth";
  */
 
 /**
- * Hands Clerk's `getToken` to the plain-module API client. Renders nothing.
+ * Hands Clerk's `getToken` and identity state to the plain modules. Renders
+ * nothing.
  *
- * Cleanup on unmount clears the getter, so a torn-down tree cannot leave
+ * The token getter alone is not enough (issue #78): a consumer that asks for a
+ * token before this effect has run gets `null`, sends an unauthenticated
+ * request, and used to mistake the backend's `401` for "signed out". The
+ * identity snapshot lets such a consumer know whether the question has an
+ * answer yet, and wait for one instead.
+ *
+ * Cleanup on unmount clears both, so a torn-down tree cannot leave
  * `lib/api.ts` holding a closure over a dead Clerk instance.
  */
 function SessionTokenBridge() {
-  const { getToken } = useAuth();
+  const { getToken, isLoaded, isSignedIn, userId } = useAuth();
+
+  useEffect(() => {
+    setIdentitySnapshot({
+      isLoaded: isLoaded === true,
+      isSignedIn: isSignedIn === true,
+      userId: userId ?? null,
+    });
+  }, [isLoaded, isSignedIn, userId]);
 
   useEffect(() => {
     setSessionTokenGetter(() => getToken());
     return () => setSessionTokenGetter(null);
   }, [getToken]);
+
+  useEffect(
+    () => () => {
+      setIdentitySnapshot(null);
+    },
+    [],
+  );
 
   return null;
 }

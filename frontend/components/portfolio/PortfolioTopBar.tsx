@@ -7,15 +7,10 @@ import { AppNav } from "@/components/shell/AppNav";
 import { UnlinkDialog } from "@/components/portfolio/UnlinkDialog";
 import { UserMenu } from "@/components/UserMenu";
 import type { PortfolioSummary } from "@/lib/api";
+import { PRODUCT_NAV_LINKS } from "./pageLinks";
 import { PrivacyToggle } from "./PrivacyToggle";
 import { ThemeToggle } from "./ThemeToggle";
 import { Button, Chip } from "@/components/ui/adp";
-
-/** The product surfaces, in the order they are offered everywhere. */
-const NAV_LINKS = [
-  { href: "/portfolio", label: "Portfolio" },
-  { href: "/lab", label: "Lab" },
-];
 
 const LINK_LABEL: Record<PortfolioSummary["link_health"], { text: string; ok: boolean }> = {
   linked: { text: "IND Money · linked", ok: true },
@@ -76,6 +71,7 @@ export function PortfolioTopBar({
   demo,
   onRefresh,
   refreshing,
+  updating = false,
   cooldown,
   onCapture,
   captureState = "idle",
@@ -84,6 +80,12 @@ export function PortfolioTopBar({
   demo: boolean;
   onRefresh: () => void;
   refreshing: boolean;
+  /**
+   * A revalidation is in flight behind the painted values (issue #78, phase 2).
+   * Subtle on purpose: the numbers on screen are real, they are just being
+   * re-read, and a spinner over them would say "empty" when nothing is.
+   */
+  updating?: boolean;
   /** Seconds left before another refresh is allowed; 0 means ready. */
   cooldown: number;
   onCapture: () => void;
@@ -102,8 +104,20 @@ export function PortfolioTopBar({
       </Link>
       {/* Replaces the static "/ Portfolio" breadcrumb: the same "you are here",
           but the Lab is one click away instead of a typed URL. */}
-      <AppNav links={NAV_LINKS} className="text-[13px]" />
+      <AppNav links={PRODUCT_NAV_LINKS} className="text-[13px]" />
       <span className="flex-1" />
+      {updating && !refreshing ? (
+        <span
+          className="flex items-center gap-1.5 text-xs text-muted-foreground"
+          aria-live="polite"
+        >
+          <span
+            className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--adp-accent)]"
+            aria-hidden
+          />
+          updating…
+        </span>
+      ) : null}
       <PrivacyToggle />
       <ThemeToggle />
       <Button
