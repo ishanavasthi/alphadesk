@@ -23,13 +23,14 @@ import secrets
 from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
+import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.routes.portfolio import connector_factory as connector_factory_dep
 from portfolio.connectors import PortfolioConnector
 from services import portfolio_cache
-from services.amfi import fetch_nav_all, ingest_nav_all
+from services.amfi import NavFileRejected, fetch_nav_all, ingest_nav_all
 from services.snapshots import (
     RAW_RETENTION_DAYS,
     capture_all,
@@ -188,12 +189,32 @@ async def amfi_ingest(
     unknown category header is reported as `unmapped_categories` rather than
     guessed into a bucket. See `services.amfi`.
 
-    Answers 200 with counts; a fetch failure is a 5xx the workflow retries,
-    because a run that could not read the file has nothing to report as done.
+    Answers 200 with counts. Anything that is not a whole file is a **502**
+    and writes nothing, so the trigger goes red instead of recording the night
+    as ingested: `amfi_fetch_failed` (non-2xx or network error) or
+    `amfi_file_rejected` (an HTML error page, no header line, a cut-off last
+    row, or fewer schemes than `services.amfi.MIN_SCHEMES`).
     """
     database = _require_database(session)
-    text = await fetch_nav_all_text()
-    report = await ingest_nav_all(text, database)
+    try:
+        text = await fetch_nav_all_text()
+    except httpx.HTTPError as exc:
+        log.error("amfi ingest: fetch failed: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "amfi_fetch_failed",
+                "message": f"Could not download NAVAll.txt: {type(exc).__name__}: {exc}",
+            },
+        ) from exc
+    try:
+        report = await ingest_nav_all(text, database)
+    except NavFileRejected as exc:
+        log.error("amfi ingest: file rejected, nothing written: %s", exc)
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "amfi_file_rejected", "message": str(exc)},
+        ) from exc
     log.info(
         "amfi ingest: rows=%d schemes=%d nav_points=%d unmapped=%d",
         report.rows,

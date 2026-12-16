@@ -80,7 +80,7 @@ Mark secrets as **Secret**.
 | `CLERK_ISSUER` | `https://<slug>.clerk.accounts.dev` | **required** |
 | `CLERK_AUTHORIZED_PARTIES` | the live frontend origin(s), comma-sep (`https://alphadesk.ishanavasthi.in`) | **required — unset ⇒ 503 on every auth** |
 | `ALPHADESK_OPERATOR_EMAIL` | your Clerk sign-in email | one-off: adopts pre-F3 `local` snapshot history to your account on first sign-in; unset ⇒ adoption never runs |
-| `CRON_SECRET` | `openssl rand -base64 32` | secret; guards `POST /internal/snapshot|prune`; also a **GitHub Actions secret** |
+| `CRON_SECRET` | `openssl rand -base64 32` | secret; guards `POST /internal/snapshot|amfi-ingest|prune`; also a **GitHub Actions secret** |
 | `OPENAI_API_KEY` | your OpenAI key | secret; the portfolio AI overview (A1). Set a provider-side budget cap in the OpenAI dashboard |
 | `GROQ_API_KEY` | your Groq key | secret; the Lab / research agents |
 | `NVIDIA_API_KEY` | your NIM key (`nvapi-…`) | secret; only needed when a family names `provider=nvidia` |
@@ -197,11 +197,13 @@ ensure that exact origin is in the backend `CORS_ALLOW_ORIGINS` **and**
 
 **Primary:** `infra/snapshot-cron` is a cron-only Cloudflare Worker that calls
 `POST /internal/snapshot` at 23:45 IST (retry 01:00 IST); the 01:00 retry also
-prunes raw payloads older than 90 days, budget permitting (#96). It fires on the
-minute. Deploy and secret steps are in its `README.md`. It needs the Worker
+runs the AMFI fund ingest (`POST /internal/amfi-ingest`, #43, after AMFI
+publishes NAVAll.txt ~23:00 IST) and then prunes raw payloads older than 90
+days, each budget permitting (#96). It fires on the minute. Deploy and secret steps are in its `README.md`. It needs the Worker
 secret `CRON_SECRET` (matching the Space); `BACKEND_URL` is in `wrangler.jsonc`.
 
-**Backup:** `.github/workflows/snapshot.yml` runs the same crons. Needs repo
+**Backup:** `.github/workflows/snapshot.yml` runs the same crons (its `amfi`
+job mirrors the ingest on the 01:00 schedule). Needs repo
 **secret** `CRON_SECRET` (matching the Space) and repo **variable**
 `BACKEND_URL`. GitHub's schedule is best-effort and was starting runs 5–6 h late
 (#94), so a scheduled capture that starts after 06:00 IST skips itself instead

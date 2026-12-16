@@ -95,6 +95,12 @@ SOURCE_MFAPI = "mfapi"
 _REFERENCE_BATCH = 500
 _NAV_BATCH = 1000
 
+#: The fewest schemes a genuine NAVAll.txt can carry. The live file lists
+#: ~14,000+; a body with fewer than this is a cut-off download or a stub page,
+#: and ingesting it would report a "successful" night that stored next to
+#: nothing. Read at call time so a test with the 37-row fixture can lower it.
+MIN_SCHEMES = 1000
+
 _CATEGORY_HEADER_RE = re.compile(r"^(?:(Open|Close) Ended Schemes)\((.*)\)\s*$")
 _PLAN_RE = re.compile(r"\b(direct|regular)\s+plan\b", re.IGNORECASE)
 
@@ -305,17 +311,42 @@ def _blank_to_none(value: Optional[str]) -> Optional[str]:
 
 
 def parse_amfi_date(value: Optional[str]) -> Optional[date]:
-    """Parse AMFI's `dd-Mon-yyyy` (e.g. `15-Dec-2026`), or None if malformed."""
+    """Parse AMFI's `dd-Mon-yyyy` (e.g. `15-Dec-2026`), or None if malformed.
+
+    The year must be four digits: a line cut off mid-date (`15-Dec-20`) must not
+    parse as the year 20.
+    """
     if not value:
         return None
     parts = value.strip().split("-")
     if len(parts) != 3:
         return None
     day, month, year = parts
+    if len(year.strip()) != 4:
+        return None
     try:
         return date(int(year), _MONTHS[month.strip().lower()], int(day))
     except (KeyError, ValueError):
         return None
+
+
+def valid_nav(value: Any) -> Optional[Decimal]:
+    """A usable NAV as Decimal, or None.
+
+    `Decimal` happily parses `NaN`, `Infinity` and `sNaN`, and Postgres
+    `numeric` stores NaN, so without this a placeholder would land in history as
+    a price. A NAV is a positive unit price: zero (AMFI writes `0` for some dead
+    schemes) and negatives are placeholders too.
+    """
+    if value is None:
+        return None
+    try:
+        nav = value if isinstance(value, Decimal) else Decimal(str(value).strip().replace(",", ""))
+    except (InvalidOperation, ValueError):
+        return None
+    if not nav.is_finite() or nav <= 0:
+        return None
+    return nav
 
 
 def _parse_nav(value: Optional[str]) -> Optional[Decimal]:
@@ -323,10 +354,7 @@ def _parse_nav(value: Optional[str]) -> Optional[Decimal]:
     cleaned = _blank_to_none(value)
     if cleaned is None:
         return None
-    try:
-        return Decimal(cleaned.replace(",", ""))
-    except InvalidOperation:
-        return None
+    return valid_nav(cleaned)
 
 
 def _normalize_plan(value: Optional[str]) -> Optional[str]:
@@ -422,6 +450,11 @@ class ParsedNavFile:
     malformed_rows: int = 0
     nav_missing: int = 0
     date_missing: int = 0
+    #: Whether AMFI's own `Scheme Code;...` header line was seen.
+    has_header: bool = False
+    #: The last `;` line could not be a complete row (fewer fields than the
+    #: header, or a non-blank date that does not parse): the download was cut.
+    truncated: bool = False
 
 
 def _column_map(header_line: str) -> dict[str, int]:
@@ -482,6 +515,8 @@ def parse_nav_all(text: str) -> ParsedNavFile:
     current_amc: Optional[str] = None
     current_category: Optional[str] = None
     columns: Optional[dict[str, int]] = None
+    header_fields = 0
+    last_row_fields: Optional[list[str]] = None
 
     for raw_line in text.splitlines():
         line = raw_line.replace("\r", "").lstrip("\ufeff").strip()
@@ -501,9 +536,12 @@ def parse_nav_all(text: str) -> ParsedNavFile:
 
         if line.casefold().startswith("scheme code"):
             columns = _column_map(line)
+            header_fields = len(line.split(";"))
+            parsed.has_header = True
             continue
 
         fields = [field.strip() for field in line.split(";")]
+        last_row_fields = fields
         mapping = columns or _fallback_columns(len(fields))
 
         def cell(name: str) -> Optional[str]:
@@ -548,7 +586,51 @@ def parse_nav_all(text: str) -> ParsedNavFile:
             )
         )
 
+    if last_row_fields is not None and columns is not None:
+        date_index = columns.get("date")
+        date_cell = (
+            last_row_fields[date_index]
+            if date_index is not None and date_index < len(last_row_fields)
+            else None
+        )
+        # A cut exactly after a `;` leaves a full field count and an empty
+        # date; the last row ending on its separator is treated as cut too.
+        parsed.truncated = (
+            len(last_row_fields) < header_fields
+            or last_row_fields[-1] == ""
+            or (_blank_to_none(date_cell) is not None and parse_amfi_date(date_cell) is None)
+        )
+
     return parsed
+
+
+class NavFileRejected(ValueError):
+    """The fetched body is not a complete NAVAll.txt; nothing was written."""
+
+
+_HTML_RE = re.compile(r"<\s*(?:!doctype|html|head|body)\b", re.IGNORECASE)
+
+
+def validate_nav_file(
+    text: str, parsed: ParsedNavFile, *, min_schemes: Optional[int] = None
+) -> None:
+    """Refuse a body that is not a whole AMFI file, before anything is written.
+
+    An error page, a cut-off download or an empty body would otherwise be
+    upserted and answered with a 200, and the night would read as ingested.
+    """
+    floor = MIN_SCHEMES if min_schemes is None else min_schemes
+    if _HTML_RE.search(text[:4096]):
+        raise NavFileRejected("the body is an HTML page, not NAVAll.txt")
+    if not parsed.has_header:
+        raise NavFileRejected("no `Scheme Code;...` header line in the body")
+    if parsed.truncated:
+        raise NavFileRejected("the last row is incomplete; the download was cut off")
+    schemes = len({row.scheme_code for row in parsed.rows})
+    if schemes < floor:
+        raise NavFileRejected(
+            f"only {schemes} scheme(s) in the file, below the floor of {floor}"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -634,11 +716,18 @@ async def upsert_nav_points(
     re-running the same input writes nothing new, and a corrected NAV replaces
     the old one instead of piling a second row beside it. The backfill script
     calls this with ``source=mfapi``; the daily ingest with ``source=amfi``.
+
+    **AMFI is the source of record.** An ``mfapi`` write only ever updates a row
+    that is itself ``mfapi``; it never replaces an AMFI value, so re-running the
+    backfill after the daily ingest has started is harmless. An AMFI write
+    replaces either. Non-finite and non-positive NAVs are dropped.
     """
     stamp = now or utcnow()
     deduped: dict[tuple[str, date], Decimal] = {}
     for scheme_code, nav_date, nav in points:
-        deduped[(scheme_code, nav_date)] = nav
+        checked = valid_nav(nav)
+        if checked is not None:
+            deduped[(scheme_code, nav_date)] = checked
 
     for chunk in _chunks(list(deduped.items()), _NAV_BATCH):
         statement = pg_insert(FundNav).values(
@@ -660,6 +749,7 @@ async def upsert_nav_points(
                 "source": statement.excluded.source,
                 "updated_at": statement.excluded.updated_at,
             },
+            where=(FundNav.source == SOURCE_MFAPI) if source == SOURCE_MFAPI else None,
         )
         await session.execute(statement)
     return len(deduped)
@@ -671,15 +761,20 @@ async def ingest_nav_all(
     *,
     source: str = SOURCE_AMFI,
     now: Optional[datetime] = None,
+    min_schemes: Optional[int] = None,
 ) -> IngestReport:
     """Parse one AMFI file and upsert it into `fund_reference` + `fund_nav`.
 
     Idempotent: both writes are upserts keyed on the natural identity
     (`scheme_code`, and `(scheme_code, nav_date)`), so the same file twice
     leaves the same rows. Commits once at the end; the caller owns the session.
+
+    Raises :class:`NavFileRejected`, writing nothing, when the body is not a
+    whole file (see :func:`validate_nav_file`).
     """
     stamp = now or utcnow()
     parsed = parse_nav_all(text)
+    validate_nav_file(text, parsed, min_schemes=min_schemes)
     report = IngestReport(
         rows=len(parsed.rows),
         malformed_rows=parsed.malformed_rows,
@@ -770,6 +865,8 @@ __all__ = [
     "AMFI_NAV_URL",
     "CATEGORY_MAP",
     "IngestReport",
+    "MIN_SCHEMES",
+    "NavFileRejected",
     "NavRow",
     "ParsedNavFile",
     "SOURCE_AMFI",
@@ -781,4 +878,6 @@ __all__ = [
     "parse_amfi_date",
     "parse_nav_all",
     "upsert_nav_points",
+    "valid_nav",
+    "validate_nav_file",
 ]

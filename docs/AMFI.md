@@ -23,10 +23,23 @@ table would be able to erase it. Join the two on `scheme_code`.
 `https://portal.amfiindia.com/spages/NAVAll.txt` itself and returns counts
 including `unmapped_categories`.
 
-Wire it on the same IST schedule machinery as the snapshot job (the Cloudflare
-worker in `infra/snapshot-cron` / `.github/workflows/snapshot.yml` backup). AMFI
-publishes NAVs around 23:00 IST, so any run after that (e.g. 23:50 IST) sees the
-day's file. Re-running is harmless: both writes are upserts.
+**Scheduled** on the Cloudflare Worker's 01:00 IST run (`infra/snapshot-cron`,
+after the snapshot retry and before the prune, in the same invocation rather
+than a third cron), with the `amfi` job in `.github/workflows/snapshot.yml` as
+the backup on the same schedule. AMFI publishes NAVs around 23:00 IST, so 01:00
+sees the day's file. Re-running is harmless: both writes are upserts.
+
+**A bad file is a failure, not a day.** Nothing is written and the route
+answers **502** when the download fails or is non-2xx (`amfi_fetch_failed`), or
+the body is an HTML page, has no `Scheme Code;...` header, ends on a cut-off row
+(short field count, a trailing `;`, or a date that does not parse with a
+four-digit year), or lists fewer than `services.amfi.MIN_SCHEMES` (1000)
+schemes (`amfi_file_rejected`). The Worker run then fails naming the AMFI
+ingest. A header-less six-column body is parsed in tests but refused by the
+route.
+
+**NAV values** that are NaN, infinite, zero or negative are skipped (the
+reference row is still kept); AMFI writes `0` for some dead schemes.
 
 ## One-time history backfill (mfapi.in)
 
@@ -42,6 +55,9 @@ python -m scripts.backfill_fund_nav --all --dry-run    # fetch and report, write
 ```
 
 Run the AMFI ingest once first if you want `--all` to have schemes to iterate.
+The backfill never overwrites an AMFI-sourced row: an `mfapi` write only updates
+a row whose `source` is `mfapi`, so re-running it is safe after the daily
+ingest has started.
 
 ## Category normalization
 

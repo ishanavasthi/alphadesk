@@ -18,7 +18,10 @@ Usage (from `backend/`, with `DATABASE_URL` set)::
 
 Rows are written with ``source='mfapi'`` through the same upsert the daily
 ingest uses, so re-running is idempotent and a later AMFI row for the same
-(scheme, date) simply wins. Dates from mfapi are `dd-mm-yyyy`.
+(scheme, date) simply wins. The reverse never happens: an mfapi write leaves an
+existing AMFI row alone, so re-running the backfill cannot replace the source
+of record. Non-finite and non-positive NAVs are skipped. Dates from mfapi are
+`dd-mm-yyyy`.
 """
 
 from __future__ import annotations
@@ -27,14 +30,14 @@ import argparse
 import asyncio
 import logging
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 import httpx
 from sqlalchemy import select
 
 from db.models import FundReference
 from db.session import dispose_engine, get_sessionmaker
-from services.amfi import SOURCE_MFAPI, upsert_nav_points
+from services.amfi import SOURCE_MFAPI, upsert_nav_points, valid_nav
 
 log = logging.getLogger("backfill_fund_nav")
 
@@ -57,9 +60,8 @@ def _parse_mfapi_points(payload: dict) -> list[tuple[date, Decimal]]:
     points: list[tuple[date, Decimal]] = []
     for entry in payload.get("data") or []:
         nav_date = _parse_mfapi_date(str(entry.get("date", "")))
-        try:
-            nav = Decimal(str(entry.get("nav", "")).replace(",", ""))
-        except InvalidOperation:
+        nav = valid_nav(entry.get("nav"))
+        if nav is None:
             continue
         if nav_date is not None:
             points.append((nav_date, nav))

@@ -44,6 +44,12 @@
 #   19:45 UTC Sun          prune: drop snapshot_raw payloads older than 90 days.
 #                          Normalized rows and daily totals are kept forever.
 #
+# The 01:00 IST schedule also runs the `amfi` job (#43): POST
+# /internal/amfi-ingest, after AMFI has published NAVAll.txt (~23:00 IST). The
+# Worker does the same on its 01:00 run; this is the backup. No late-start
+# guard: every row carries its own NAV date and the ingest is an upsert, so a
+# late or duplicate run is harmless.
+#
 # ---------------------------------------------------------------------------
 # **The 60-day landmine.** GitHub disables scheduled workflows in a repository
 # with no activity for 60 days — silently, and for keepalive.yml at the same
@@ -65,6 +71,10 @@ on:
         description: "Run the raw-payload prune instead of a capture"
         type: boolean
         default: false
+      amfi:
+        description: "Run the AMFI fund ingest instead of a capture"
+        type: boolean
+        default: false
 
 env:
   PRUNE_CRON: "45 19 * * 0"
@@ -75,7 +85,7 @@ jobs:
     # retry already covered that day 15 minutes earlier.
     if: >-
       github.event_name == 'schedule' && github.event.schedule != '45 19 * * 0'
-      || github.event_name == 'workflow_dispatch' && inputs.prune != true
+      || github.event_name == 'workflow_dispatch' && inputs.prune != true && inputs.amfi != true
     runs-on: ubuntu-latest
     # Worst case, computed rather than guessed — the final retry must never be
     # killed by the job clock, because a killed retry is a permanently lost day:
@@ -286,3 +296,42 @@ jobs:
           echo "prune: HTTP $code"
           cat response.json 2>/dev/null || true
           if [ "$code" != "200" ]; then echo "::error::Prune failed ($code)."; exit 1; fi
+
+  amfi:
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '30 19 * * *'
+      || github.event_name == 'workflow_dispatch' && inputs.amfi == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Ingest AMFI NAVAll.txt
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$BACKEND_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::error::BACKEND_URL variable and CRON_SECRET secret are required."
+            exit 1
+          fi
+          root="${BACKEND_URL%/}/"
+          deadline=$(( $(date +%s) + 420 ))
+          attempt=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            attempt=$(( attempt + 1 ))
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -m 20 "$root" || true)
+            code=${code:-000}
+            echo "wake attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ]; then break; fi
+            sleep 10
+          done
+          # The backend answers 502 and writes nothing when AMFI's file is an
+          # error page, cut off, headerless or nearly empty, so anything but a
+          # 200 is a night with no NAVs stored.
+          code=$(curl -sS -X POST -m 180 \
+            -H "x-cron-secret: $CRON_SECRET" \
+            -o response.json -w '%{http_code}' \
+            "${BACKEND_URL%/}/internal/amfi-ingest" || true)
+          code=${code:-000}
+          echo "amfi-ingest: HTTP $code"
+          cat response.json 2>/dev/null || true
+          if [ "$code" != "200" ]; then echo "::error::AMFI ingest failed ($code)."; exit 1; fi

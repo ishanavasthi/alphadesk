@@ -23,15 +23,31 @@ import pytest
 from sqlalchemy import delete, func, select, text
 
 from db.models import FundNav, FundReference, User
+from scripts.backfill_fund_nav import _parse_mfapi_points
+from services import amfi
 from services.amfi import (
     CATEGORY_MAP,
+    NavFileRejected,
     ingest_nav_all,
     normalize_category,
     parse_amfi_date,
     parse_nav_all,
+    upsert_nav_points,
+    valid_nav,
 )
 
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "amfi" / "NAVAll_sample.txt"
+
+HEADER = (
+    "Scheme Code;ISIN Div Payout/ISIN Growth;ISIN Div Reinvestment;"
+    "Scheme Name;Plan;Option;Net Asset Value;Date\r\n"
+)
+
+
+@pytest.fixture(autouse=True)
+def small_files_are_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The 37-row fixture stands in for a ~14k-scheme file; the floor has its own test."""
+    monkeypatch.setattr(amfi, "MIN_SCHEMES", 1)
 
 
 def fixture_text() -> str:
@@ -128,6 +144,101 @@ def test_amfi_date_parsing_is_locale_independent_and_strict() -> None:
     assert parse_amfi_date("31-Feb-2026") is None
     assert parse_amfi_date("not-a-date") is None
     assert parse_amfi_date("") is None
+    # A line cut off mid-date must not parse as the year 20 or 202.
+    assert parse_amfi_date("15-Dec-20") is None
+    assert parse_amfi_date("15-Dec-202") is None
+
+
+@pytest.mark.parametrize(
+    "raw", ["NaN", "nan", "sNaN", "Infinity", "-Infinity", "inf", "0", "0.0000", "-1.5"]
+)
+def test_a_non_finite_or_non_positive_nav_is_rejected(raw: str) -> None:
+    assert valid_nav(raw) is None
+    body = (
+        HEADER
+        + "Open Ended Schemes(Debt Scheme - Liquid Fund)\r\n"
+        + "Axis Mutual Fund\r\n"
+        + f"999002;INF000000002;-;Axis Odd Fund;Direct Plan;Growth;{raw};15-Dec-2026\r\n"
+    )
+    parsed = parse_nav_all(body)
+    assert len(parsed.rows) == 1  # the reference row is still kept...
+    assert parsed.rows[0].nav is None  # ...but the NAV is not
+    assert parsed.nav_missing == 1
+
+
+def test_a_positive_finite_nav_is_kept() -> None:
+    assert valid_nav("3,212.5860") == Decimal("3212.5860")
+    assert valid_nav(Decimal("10")) == Decimal("10")
+
+
+def test_mfapi_backfill_skips_non_finite_navs() -> None:
+    payload = {
+        "data": [
+            {"date": "15-12-2026", "nav": "NaN"},
+            {"date": "14-12-2026", "nav": "Infinity"},
+            {"date": "13-12-2026", "nav": "0.00000"},
+            {"date": "12-12-2026", "nav": "10.12340"},
+        ]
+    }
+    assert _parse_mfapi_points(payload) == [(date(2026, 12, 12), Decimal("10.12340"))]
+
+
+# --------------------------------------------------------------------------- #
+# A body that is not a whole file is refused, not ingested
+# --------------------------------------------------------------------------- #
+def test_the_whole_fixture_is_accepted_as_complete() -> None:
+    parsed = parse_nav_all(fixture_text())
+    assert parsed.has_header
+    assert not parsed.truncated
+
+
+@pytest.mark.parametrize("cut", [1, 3, 9, 11, 12, 20])
+def test_a_cut_off_last_line_is_detected(cut: int) -> None:
+    body = fixture_text().rstrip("\r\n")
+    parsed = parse_nav_all(body[:-cut])
+    assert parsed.truncated, f"cut {cut} chars"
+
+
+def test_a_file_ending_on_a_complete_row_without_newline_is_not_truncated() -> None:
+    assert not parse_nav_all(fixture_text().rstrip("\r\n")).truncated
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (
+            "<!DOCTYPE html><html><head><title>503 Service Unavailable</title>"
+            "</head><body>Scheme Code;x</body></html>",
+            "HTML",
+        ),
+        ("Service temporarily unavailable\r\n", "header"),
+        ("", "header"),
+        (HEADER, "scheme"),
+    ],
+)
+async def test_an_error_page_or_empty_file_is_rejected_and_writes_nothing(
+    db_session: Any, body: str, reason: str
+) -> None:
+    with pytest.raises(NavFileRejected, match=reason):
+        await ingest_nav_all(body, db_session)
+    assert await _counts(db_session) == {"fund_reference": 0, "fund_nav": 0}
+
+
+async def test_a_cut_off_file_is_rejected_and_writes_nothing(db_session: Any) -> None:
+    body = fixture_text().rstrip("\r\n")[:-6]
+    with pytest.raises(NavFileRejected, match="cut off"):
+        await ingest_nav_all(body, db_session)
+    assert await _counts(db_session) == {"fund_reference": 0, "fund_nav": 0}
+
+
+async def test_a_file_below_the_scheme_floor_is_rejected(
+    db_session: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real floor: 37 schemes is a stub, not tonight's file."""
+    monkeypatch.setattr(amfi, "MIN_SCHEMES", 1000)
+    with pytest.raises(NavFileRejected, match="below the floor of 1000"):
+        await ingest_nav_all(fixture_text(), db_session)
+    assert await _counts(db_session) == {"fund_reference": 0, "fund_nav": 0}
 
 
 # --------------------------------------------------------------------------- #
@@ -252,6 +363,63 @@ async def test_reingest_updates_a_corrected_nav_in_place(db_session: Any) -> Non
     assert len(rows) == 1
     assert rows[0].nav == Decimal("3212.9999")
     assert rows[0].source == "amfi"
+
+
+async def test_backfill_never_overwrites_an_amfi_row(db_session: Any) -> None:
+    """Re-running the mfapi backfill must not replace the source of record."""
+    await ingest_nav_all(fixture_text(), db_session)
+    day = date(2026, 12, 15)
+    await upsert_nav_points(
+        db_session,
+        [("120389", day, Decimal("1.0000")), ("120389", date(2001, 1, 1), Decimal("2.0000"))],
+        source=amfi.SOURCE_MFAPI,
+    )
+    await db_session.commit()
+
+    async def _row(nav_date: date) -> FundNav:
+        db_session.expire_all()
+        return (
+            await db_session.execute(
+                select(FundNav).where(
+                    FundNav.scheme_code == "120389", FundNav.nav_date == nav_date
+                )
+            )
+        ).scalar_one()
+
+    kept = await _row(day)
+    assert (kept.nav, kept.source) == (Decimal("3212.5860"), "amfi")
+    # A date AMFI never covered is still backfilled...
+    seeded = await _row(date(2001, 1, 1))
+    assert (seeded.nav, seeded.source) == (Decimal("2.0000"), "mfapi")
+
+    # ...a re-run may correct its own mfapi row...
+    await upsert_nav_points(
+        db_session, [("120389", date(2001, 1, 1), Decimal("2.5000"))],
+        source=amfi.SOURCE_MFAPI,
+    )
+    await db_session.commit()
+    assert (await _row(date(2001, 1, 1))).nav == Decimal("2.5000")
+
+    # ...and an AMFI value for the same date replaces it.
+    await upsert_nav_points(
+        db_session, [("120389", date(2001, 1, 1), Decimal("3.0000"))],
+        source=amfi.SOURCE_AMFI,
+    )
+    await db_session.commit()
+    replaced = await _row(date(2001, 1, 1))
+    assert (replaced.nav, replaced.source) == (Decimal("3.0000"), "amfi")
+
+
+async def test_a_nan_nav_never_reaches_fund_nav(db_session: Any) -> None:
+    written = await upsert_nav_points(
+        db_session,
+        [("999003", date(2026, 12, 15), Decimal("NaN")),
+         ("999003", date(2026, 12, 14), Decimal("Infinity")),
+         ("999003", date(2026, 12, 13), Decimal("10.5"))],
+    )
+    await db_session.commit()
+    assert written == 1
+    assert (await _counts(db_session))["fund_nav"] == 1
 
 
 async def test_unmapped_category_is_loud_and_keeps_the_raw_header(

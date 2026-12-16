@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  AMFI_MARGIN_SECONDS,
+  AMFI_TIMEOUT_SECONDS,
   CAPTURE_CRONS,
   CRON_WALL_BUDGET_SECONDS,
   PRUNE_MARGIN_SECONDS,
@@ -19,6 +21,9 @@ const ENV = { BACKEND_URL: "https://backend.example/", CRON_SECRET: "s3cret" };
 const [PRIMARY, RETRY] = CAPTURE_CRONS;
 const PRUNE_URL = "https://backend.example/internal/prune?days=90";
 const isPrune = (c) => c.url.includes("/internal/prune");
+const AMFI_URL = "https://backend.example/internal/amfi-ingest";
+const isAmfi = (c) => c.url.includes("/internal/amfi-ingest");
+const amfiOk = { rows: 14000, schemes: 14000, nav_points: 13000, unmapped_categories: {} };
 
 /** A fake world: virtual clock, recorded sleeps, logs and requests, scripted replies. */
 function world(script) {
@@ -69,6 +74,7 @@ test("the primary cron never prunes", async () => {
   const result = await runScheduled(PRIMARY, ENV, w.deps);
   assert.equal(result.cleanup, undefined);
   assert.ok(!w.calls.some(isPrune), "the 23:45 run leaves retention to the 01:00 run");
+  assert.ok(!w.calls.some(isAmfi), "the 23:45 run leaves the AMFI ingest to the 01:00 run");
 });
 
 test("the retry cron captures too", async () => {
@@ -92,11 +98,78 @@ test("the retry runs the cleanup after a successful capture", async () => {
   assert.equal(result.cleanup.result.deleted, 12);
   assert.deepEqual(
     w.calls.map((c) => c.url),
-    ["https://backend.example/", "https://backend.example/internal/snapshot", PRUNE_URL],
-    "snapshot first, then the prune",
+    ["https://backend.example/", "https://backend.example/internal/snapshot", AMFI_URL, PRUNE_URL],
+    "snapshot first, then the AMFI ingest, then the prune",
   );
-  assert.equal(w.calls[2].method, "POST");
-  assert.equal(w.calls[2].headers["x-cron-secret"], "s3cret");
+  for (const call of w.calls.slice(2)) {
+    assert.equal(call.method, "POST");
+    assert.equal(call.headers["x-cron-secret"], "s3cret");
+    assert.ok(call.signal, "every request carries a timeout signal");
+  }
+});
+
+test("the retry ingests AMFI and reports it", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 0, days: 90 } };
+    if (isAmfi(c)) return { status: 200, body: amfiOk };
+    return { status: 200, body: ok };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+  assert.deepEqual(result.amfi, { skipped: false, result: amfiOk });
+  assert.equal(w.calls.filter(isAmfi).length, 1);
+});
+
+test("a rejected AMFI file fails the run with an AMFI message, after the prune", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isPrune(c)) return { status: 200, body: { deleted: 0, days: 90 } };
+    if (isAmfi(c)) {
+      return {
+        status: 502,
+        body: { detail: { code: "amfi_file_rejected", message: "the body is an HTML page" } },
+      };
+    }
+    return { status: 200, body: ok };
+  });
+  await assert.rejects(
+    runScheduled(RETRY, ENV, w.deps),
+    /AMFI fund ingest failed \(the snapshot succeeded\): HTTP 502 amfi_file_rejected: the body is an HTML page/,
+  );
+  assert.ok(w.calls.some(isPrune), "housekeeping still ran");
+});
+
+test("a failed capture still ingests AMFI, then reports the snapshot failure", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isAmfi(c)) return { status: 200, body: amfiOk };
+    return { status: 401 };
+  });
+  await assert.rejects(runScheduled(RETRY, ENV, w.deps), /Rejected \(401\)/);
+  assert.ok(w.calls.some(isAmfi), "a lost snapshot must not also lose the NAV day");
+  assert.ok(!w.calls.some(isPrune), "the cleanup never runs after a failed capture");
+});
+
+test("the AMFI ingest is skipped and logged when the budget is short", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200, advance: 800 };
+    return { status: 200, body: ok };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+  assert.equal(result.amfi.skipped, true);
+  assert.ok(!w.calls.some(isAmfi));
+  assert.ok(w.logs.some((line) => /AMFI ingest skipped/.test(line)));
+});
+
+test("a slow AMFI ingest leaves the prune to skip rather than cross the limit", async () => {
+  const w = world((c) => {
+    if (isWake(c)) return { status: 200 };
+    if (isAmfi(c)) return { status: 200, body: amfiOk, advance: 800 };
+    return { status: 200, body: ok };
+  });
+  const result = await runScheduled(RETRY, ENV, w.deps);
+  assert.equal(result.cleanup.skipped, true);
+  assert.ok(!w.calls.some(isPrune));
 });
 
 test("the cleanup also runs after a no-op capture", async () => {
@@ -235,6 +308,9 @@ test("worst case fits Cloudflare's 15-minute cron wall-time limit", () => {
   // A worst-case capture leaves too little for the prune, so the budget check
   // is what keeps retry + cleanup inside the limit: it must skip there.
   assert.ok(worstCapture + PRUNE_TIMEOUT_SECONDS + PRUNE_MARGIN_SECONDS > CRON_WALL_BUDGET_SECONDS);
+  // Likewise for the AMFI ingest; each step's own check bounds the total.
+  assert.ok(worstCapture + AMFI_TIMEOUT_SECONDS + AMFI_MARGIN_SECONDS > CRON_WALL_BUDGET_SECONDS);
+  assert.ok(AMFI_TIMEOUT_SECONDS + AMFI_MARGIN_SECONDS < CRON_WALL_BUDGET_SECONDS);
 });
 
 test("wrangler.jsonc schedules exactly the crons the code handles", async () => {

@@ -1,4 +1,4 @@
-// Nightly snapshot trigger for AlphaDesk (#94). See README.md.
+// Nightly snapshot + AMFI ingest trigger for AlphaDesk (#94, #43). See README.md.
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "alphadesk-snapshot-cron",
@@ -13,7 +13,7 @@
     // missing from there is rejected as "Unknown cron".
     "crons": [
       "15 18 * * *", // 23:45 IST  primary capture (never prunes)
-      "30 19 * * *" // 01:00 IST  retry, then the nightly prune (same attributed day)
+      "30 19 * * *" // 01:00 IST  retry, then the AMFI fund ingest (#43), then the nightly prune
     ]
   },
   "vars": {
