@@ -12,7 +12,9 @@
  *    fallback.
  *
  * Both paths go through `reportError` in `lib/errorReporter.ts`, which
- * sanitizes before anything leaves the browser. The fallback deliberately
+ * sanitizes before anything leaves the browser, and sends nothing at all unless
+ * `NEXT_PUBLIC_ERROR_REPORTING_ENABLED=true` (the boundary's fallback still
+ * renders either way). The fallback deliberately
  * shows nothing about the error: no message, no stack, no route.
  */
 

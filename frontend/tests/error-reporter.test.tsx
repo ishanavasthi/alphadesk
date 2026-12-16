@@ -24,6 +24,7 @@ import {
 const fetchMock = vi.fn();
 
 beforeEach(() => {
+  vi.stubEnv("NEXT_PUBLIC_ERROR_REPORTING_ENABLED", "true");
   resetErrorReporterForTests();
   fetchMock.mockReset();
   fetchMock.mockResolvedValue({ ok: true });
@@ -32,6 +33,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 const TOKEN =
@@ -182,4 +184,37 @@ describe("ErrorReporter", () => {
     expect(body).not.toContain(TOKEN);
     expect(JSON.parse(body).source).toBe("boundary");
   });
+});
+
+describe("when error tracking is not configured", () => {
+  it.each([undefined, "", "false", "1"])(
+    "NEXT_PUBLIC_ERROR_REPORTING_ENABLED=%s sends nothing from any path",
+    async (value) => {
+      vi.stubEnv("NEXT_PUBLIC_ERROR_REPORTING_ENABLED", value as string);
+      vi.spyOn(console, "error").mockImplementation(() => {});
+
+      await expect(reportError({ message: "boom", source: "error" })).resolves.toBe(
+        false,
+      );
+
+      const teardown = installGlobalErrorReporting();
+      // Message only: an `error` payload with no listener would surface as a
+      // real uncaught exception in the test runner.
+      window.dispatchEvent(new ErrorEvent("error", { message: "boom" }));
+      teardown();
+
+      function Boom(): never {
+        throw new Error("render failed");
+      }
+      render(
+        <ErrorReporter>
+          <Boom />
+        </ErrorReporter>,
+      );
+      // The safe fallback still renders; only the report is suppressed.
+      expect(await screen.findByRole("alert")).toBeTruthy();
+
+      expect(fetchMock).not.toHaveBeenCalled();
+    },
+  );
 });

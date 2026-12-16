@@ -22,6 +22,12 @@
  * The server treats this as untrusted input and scrubs again; this layer exists
  * so that even the network request carries nothing private.
  *
+ * **Off unless error tracking is configured.** `NEXT_PUBLIC_ERROR_REPORTING_ENABLED`
+ * must be `"true"` — set it only on deployments whose backend has `SENTRY_DSN`.
+ * With it unset nothing is reported and no listeners are installed, so a
+ * deployment without Sentry sends no crash reports from the browser at all. Like
+ * every `NEXT_PUBLIC_*` value it is inlined at build time (see `lib/auth.ts`).
+ *
  * Reporting is best-effort by design: a failure to report must never become a
  * second error, so everything is caught, and identical errors are de-duplicated
  * (a render loop must not become a request loop) with a hard per-page cap.
@@ -143,6 +149,17 @@ export function buildReport(input: ReportInput): ClientErrorReport {
   return report;
 }
 
+/**
+ * Is browser error reporting switched on for this build?
+ *
+ * Read per call rather than captured in a module constant: Next still inlines
+ * the literal `process.env.NEXT_PUBLIC_…` reference at build time, and tests can
+ * flip it with `vi.stubEnv` without re-importing the module.
+ */
+export function errorReportingEnabled(): boolean {
+  return process.env.NEXT_PUBLIC_ERROR_REPORTING_ENABLED === "true";
+}
+
 /** Fingerprints already sent this page load, so a render loop sends one POST. */
 const sent = new Set<string>();
 
@@ -161,7 +178,7 @@ function fingerprint(report: ClientErrorReport): string {
  * actually made. Never throws and never rejects.
  */
 export async function reportError(input: ReportInput): Promise<boolean> {
-  if (typeof window === "undefined") return false;
+  if (typeof window === "undefined" || !errorReportingEnabled()) return false;
   const report = buildReport(input);
   const key = fingerprint(report);
   if (sent.has(key) || sent.size >= MAX_REPORTS_PER_PAGE) return false;
@@ -194,7 +211,7 @@ let teardown: (() => void) | null = null;
  * stacking a second pair of listeners (which would double every report).
  */
 export function installGlobalErrorReporting(): () => void {
-  if (typeof window === "undefined") return () => {};
+  if (typeof window === "undefined" || !errorReportingEnabled()) return () => {};
   if (teardown) return teardown;
 
   const onError = (event: ErrorEvent) => {
