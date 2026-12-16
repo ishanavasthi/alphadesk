@@ -923,8 +923,13 @@ async def history_points(
     touched; this is the same additive overlay `/summary` and `/holdings`
     apply, extended down the time axis.
 
-    A manual read that fails costs the FD contribution, never the chart —
-    the same posture the summary's `manual` block takes.
+    The user's **manual investments** (issue #55) ride along too: a stated
+    value has no terms to re-price it by, so each adds its ``current_value``
+    to every point on or after its ``valued_on`` and nothing before it.
+
+    A manual read that fails costs that system's contribution (FDs or
+    investments, independently), never the chart — the same posture the
+    summary's manual blocks take.
 
     Holdings the user **excluded** (`services.exclusions`) come off each day by
     the value captured for them *that day*. The captured rows are never
@@ -959,30 +964,45 @@ async def adjusted_points(
 
     # Function-local on purpose: `services.manual_fd` imports `IST` from this
     # module, so a top-level import would be a cycle.
-    from services import manual_fd
+    from services import manual_fd, manual_investment
 
+    # Each manual system is read and priced on its own: a failure in one costs
+    # only that contribution, never the other, and never the chart.
+    extra: dict[date, Decimal] = {}
     try:
-        fds = await manual_fd.list_fds(session, user_id)
-        if not fds:
-            return points
-        return [
-            HistoryPoint(
-                captured_on=p.captured_on,
-                total_value=p.total_value
-                + sum(
-                    (
+        fd_extra: dict[date, Decimal] = {}
+        for fd in await manual_fd.list_fds(session, user_id):
+            for p in points:
+                if fd.start_date <= p.captured_on:
+                    fd_extra[p.captured_on] = fd_extra.get(p.captured_on, Decimal(0)) + (
                         manual_fd.value_row(fd, p.captured_on).current_value
-                        for fd in fds
-                        if fd.start_date <= p.captured_on
-                    ),
-                    Decimal(0),
-                ),
-            )
-            for p in points
-        ]
+                    )
+        extra.update(fd_extra)
     except Exception:  # noqa: BLE001 - additive, like every other manual merge
-        log.warning("history: manual deposits unavailable; drawing vendor-only", exc_info=True)
+        log.warning("history: manual deposits unavailable; drawing without them", exc_info=True)
+    try:
+        investments = await manual_investment.list_investments(session, user_id)
+    except Exception:  # noqa: BLE001 - additive, like every other manual merge
+        log.warning("history: manual investments unavailable; drawing without them", exc_info=True)
+        investments = []
+    # A stated value has no terms to re-price it by day: it rides every point
+    # from the day the user says it was true (`valued_on`), and contributes
+    # nothing before — we cannot know it existed then.
+    for row in investments:
+        for p in points:
+            if row.valued_on <= p.captured_on:
+                extra[p.captured_on] = extra.get(p.captured_on, Decimal(0)) + Decimal(
+                    row.current_value
+                )
+    if not extra:
         return points
+    return [
+        HistoryPoint(
+            captured_on=p.captured_on,
+            total_value=p.total_value + extra.get(p.captured_on, Decimal(0)),
+        )
+        for p in points
+    ]
 
 
 async def last_captured_at(session: AsyncSession, user_id: str) -> Optional[datetime]:

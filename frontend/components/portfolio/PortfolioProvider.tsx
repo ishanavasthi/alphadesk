@@ -1107,9 +1107,11 @@ async function loadHoldings(
 
   setLoadingHoldings(true);
   let byType = new Map<string, BatchBucket>();
+  let batches: BatchBucket[] = [];
   try {
     const response = await (inFlight ?? getPortfolioHoldingsAll(signal, fresh));
     if (signal.aborted) return [];
+    batches = response.buckets;
     byType = new Map(response.buckets.map((bucket) => [bucket.asset_type, bucket]));
   } catch (err) {
     // The whole batch failed (the summary already gated, so this is the
@@ -1132,6 +1134,23 @@ async function loadHoldings(
     if (!batch) return toBucket(assetType, meta, "error", [], null);
     return toBucket(assetType, meta, batch.status, batch.holdings, batch.retry_after);
   });
+  // Buckets the snapshot never reported but the backend returned anyway: they
+  // carry only manual rows (gold, unlisted equity, "other"…), which count
+  // toward net worth and so must appear in the table too (issue #55).
+  for (const batch of batches) {
+    if (wanted.has(batch.asset_type) || !batch.holdings.length) continue;
+    const label =
+      batch.asset_type === "UNKNOWN" ? "Other manual holdings" : typeLabel(batch.asset_type);
+    walked.push(
+      toBucket(
+        batch.asset_type,
+        { label, value: null },
+        batch.status,
+        batch.holdings,
+        batch.retry_after,
+      ),
+    );
+  }
   if (signal.aborted) return [];
   const throttled = walked.filter((bucket) => bucket.status === "rate_limited");
   setThrottle(

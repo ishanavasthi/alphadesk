@@ -60,7 +60,7 @@ from graph.portfolio_graph import overview_stream
 from portfolio.connectors import PortfolioConnector, fresh_reads
 from portfolio.errors import PortfolioSourceError
 from portfolio.models import AssetType, PortfolioSnapshot
-from services import exclusions, portfolio_cache
+from services import exclusions, manual_investment, portfolio_cache
 from services.snapshots import attributed_day, history_points, optional_session
 
 _log = logging.getLogger(__name__)
@@ -256,7 +256,12 @@ async def overview(
     # Manual holdings (B10, #55) are ordinary `Holding` rows too. The same
     # metrics function has to see them, or the narrative describes a smaller
     # portfolio than the dashboard beside it.
-    holdings = [*holdings, *await manual_holding_models(session, user_id)]
+    # The snapshot's totals gain them too: every share and every headline the
+    # metrics take off the snapshot must describe the same portfolio the
+    # holding-row metrics do (and the dashboard's headline, which includes them).
+    manual = await manual_holding_models(session, user_id)
+    holdings = [*holdings, *manual]
+    snapshot = manual_investment.add_to_snapshot(snapshot, manual)
 
     sips = await sips_task
     history = await _history(session, user_id)

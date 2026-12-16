@@ -116,3 +116,61 @@ def test_the_value_is_never_recomputed_from_the_date() -> None:
     early = holding_for(_row(valued_on=date(2020, 1, 1)), AS_OF)
     late = holding_for(_row(valued_on=date(2026, 12, 1)), AS_OF)
     assert early.current_value == late.current_value == Decimal("400000.00")
+
+
+# --------------------------------------------------------------------------- #
+# The AI overview's snapshot gains the same holdings its rows do
+# --------------------------------------------------------------------------- #
+def _snapshot():
+    from portfolio.models import AllocationSlice, PortfolioSnapshot
+
+    return PortfolioSnapshot(
+        source="stub",
+        as_of=AS_OF,
+        net_worth=Decimal("1000"),
+        gross_value=Decimal("1000"),
+        invested_total=Decimal("800"),
+        by_asset_type=[
+            AllocationSlice(
+                label="EPF",
+                asset_type=AssetType.EPF,
+                asset_type_raw="EPF",
+                invested_amount=Decimal("100"),
+                current_value=Decimal("100"),
+                weight_pct=Decimal("10"),
+            ),
+            AllocationSlice(
+                label="US_STOCK_WALLET",
+                asset_type=AssetType.UNKNOWN,
+                asset_type_raw="US_STOCK_WALLET",
+                current_value=Decimal("50"),
+            ),
+        ],
+    )
+
+
+def test_add_to_snapshot_moves_every_total_with_the_rows() -> None:
+    gold = holding_for(
+        _row(invested_amount=Decimal("250"), current_value=Decimal("400")), AS_OF
+    )
+    epf = holding_for(
+        _row(id="b" * 32, kind="epf", invested_amount=None, current_value=Decimal("300")),
+        AS_OF,
+    )
+    out = manual_investment.add_to_snapshot(_snapshot(), [gold, epf])
+
+    assert out.net_worth == Decimal("1700")
+    assert out.gross_value == Decimal("1700")
+    # Gold's basis, plus EPF at its own value: an unknown basis adds no return.
+    assert out.invested_total == Decimal("800") + Decimal("250") + Decimal("300")
+    slices = {(s.asset_type, s.asset_type_raw): s for s in out.by_asset_type}
+    assert slices[(AssetType.EPF, "EPF")].current_value == Decimal("400")
+    assert slices[(AssetType.EPF, "EPF")].weight_pct is None
+    # Gold is UNKNOWN too, but it must not be folded into the US wallet.
+    assert slices[(AssetType.UNKNOWN, "US_STOCK_WALLET")].current_value == Decimal("50")
+    assert slices[(AssetType.UNKNOWN, "GOLD")].current_value == Decimal("400")
+
+
+def test_add_to_snapshot_without_rows_is_the_snapshot() -> None:
+    snapshot = _snapshot()
+    assert manual_investment.add_to_snapshot(snapshot, []) is snapshot

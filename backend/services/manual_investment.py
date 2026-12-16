@@ -39,7 +39,13 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import ManualInvestment, utcnow
-from portfolio.models import AssetType, Holding, derive_pnl
+from portfolio.models import (
+    AllocationSlice,
+    AssetType,
+    Holding,
+    PortfolioSnapshot,
+    derive_pnl,
+)
 #: The identity string and the IST day are B10's, imported rather than copied:
 #: a second definition of "manual" or of "today" is how two screens end up
 #: disagreeing about someone's money.
@@ -243,8 +249,100 @@ async def manual_total(session: AsyncSession, user_id: str) -> tuple[Decimal, in
     return (total.quantize(_PAISE) if count else total), count
 
 
+def add_to_snapshot(
+    snapshot: PortfolioSnapshot, manual: list[Holding]
+) -> PortfolioSnapshot:
+    """The snapshot with manual holdings (FDs and investments) added to it.
+
+    The AI overview computes concentration from holding rows and every share
+    (equity, US exposure) off the snapshot's totals. Adding manual rows to one
+    and not the other would mix two different portfolios in one narrative, so
+    they are added to both, consistent with the dashboard's headline (which
+    includes them):
+
+    - ``net_worth`` and ``gross_value`` gain every row's value;
+    - ``invested_total`` gains the cost basis where one is known, and the row's
+      own value where it is not — an unknown basis contributes *no* return
+      (M1 rule 2), never a fabricated 100% gain on a house;
+    - each row joins its ``by_asset_type`` slice (UNKNOWN rows are told apart
+      by ``asset_type_raw``), or opens a new one.
+
+    Sector, cap and asset-class slices are left as reported: a manual row has
+    no sector the source would recognise.
+    """
+    if not manual:
+        return snapshot
+    added_value = Decimal(0)
+    added_invested = Decimal(0)
+    slices = list(snapshot.by_asset_type)
+
+    def _key(asset_type: Optional[AssetType], raw: Optional[str]) -> Optional[str]:
+        if asset_type is None:
+            return None
+        if asset_type is AssetType.UNKNOWN:
+            return f"UNKNOWN:{(raw or '').strip().upper()}"
+        return asset_type.value
+
+    for holding in manual:
+        value = holding.current_value
+        basis = holding.invested_amount if holding.invested_amount is not None else value
+        added_value += value
+        added_invested += basis
+        key = _key(holding.asset_type, holding.asset_type_raw)
+        index = next(
+            (i for i, s in enumerate(slices) if _key(s.asset_type, s.asset_type_raw) == key),
+            None,
+        )
+        if index is None:
+            pnl, pnl_pct = derive_pnl(value, holding.invested_amount)
+            slices.append(
+                AllocationSlice(
+                    label=holding.asset_type_raw or holding.asset_type.value,
+                    asset_type=holding.asset_type,
+                    asset_type_raw=holding.asset_type_raw or holding.asset_type.value,
+                    invested_amount=holding.invested_amount,
+                    current_value=value,
+                    pnl=pnl,
+                    pnl_pct=pnl_pct,
+                )
+            )
+            continue
+        item = slices[index]
+        new_value = item.current_value + value
+        new_invested = (
+            item.invested_amount + basis if item.invested_amount is not None else None
+        )
+        pnl, pnl_pct = derive_pnl(new_value, new_invested)
+        slices[index] = item.model_copy(
+            update={
+                "current_value": new_value,
+                "invested_amount": new_invested,
+                "pnl": pnl,
+                "pnl_pct": pnl_pct,
+                # The source's share no longer describes the enlarged bucket.
+                "weight_pct": None,
+            }
+        )
+
+    return snapshot.model_copy(
+        update={
+            "net_worth": snapshot.net_worth + added_value,
+            "gross_value": (
+                snapshot.gross_value + added_value if snapshot.gross_value is not None else None
+            ),
+            "invested_total": (
+                snapshot.invested_total + added_invested
+                if snapshot.invested_total is not None
+                else None
+            ),
+            "by_asset_type": slices,
+        }
+    )
+
+
 __all__ = [
     "EDITABLE_FIELDS",
+    "add_to_snapshot",
     "KINDS",
     "KIND_BY_VALUE",
     "Kind",

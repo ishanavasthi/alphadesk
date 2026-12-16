@@ -1096,7 +1096,27 @@ async def holdings_all(
             "holdings": serialized,
             "retry_after": retry_after,
         }
-    return {"buckets": [buckets[t.value] for t in ordered]}
+    # Manual rows in a bucket the source never reported (gold, unlisted
+    # equity and "other" land in UNKNOWN, which IND Money rarely reports; an
+    # EPF elsewhere when the source holds none) still count toward net worth,
+    # so they get a bucket of their own rather than vanishing from the table.
+    # Manual FDs ride the same rule when the source reports no FD bucket.
+    if AssetType.FD.value not in seen:
+        manual_fds = await _manual_holdings(session, user_id)
+        if manual_fds:
+            manual_by_type = {
+                **manual_by_type,
+                AssetType.FD.value: [*manual_fds, *manual_by_type.get(AssetType.FD.value, [])],
+            }
+    manual_only = [name for name in manual_by_type if name not in seen and manual_by_type[name]]
+    for name in manual_only:
+        buckets[name] = {
+            "asset_type": name,
+            "status": "ok",
+            "holdings": manual_by_type[name],
+            "retry_after": None,
+        }
+    return {"buckets": [*(buckets[t.value] for t in ordered), *(buckets[n] for n in manual_only)]}
 
 
 @router.get("/holdings")

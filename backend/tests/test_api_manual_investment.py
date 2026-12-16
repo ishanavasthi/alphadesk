@@ -480,6 +480,56 @@ async def test_holdings_all_carries_the_manual_row_in_its_bucket(
     assert [h["external_id"] for h in manual] == [row["id"]]
 
 
+class _NoUnknownConnector(StubConnector):
+    """A source whose snapshot reports no UNKNOWN bucket (IND Money's usual)."""
+
+    async def fetch_snapshot(self, user_id: str) -> Any:
+        snapshot = await super().fetch_snapshot(user_id)
+        return snapshot.model_copy(
+            update={
+                "by_asset_type": [
+                    s for s in snapshot.by_asset_type if s.asset_type_raw != "US_STOCK_WALLET"
+                ]
+            }
+        )
+
+
+async def test_holdings_all_lists_manual_rows_in_buckets_the_source_never_reported(
+    client: Any, clerk: rsa.RSAPrivateKey
+) -> None:
+    """Gold, unlisted equity and "other" land in UNKNOWN, and real estate in RE:
+    buckets the source may not report at all. They count toward net worth, so
+    they must reach the holdings table too."""
+    main.app.dependency_overrides[connector_for_request] = lambda: _NoUnknownConnector()
+    gold = await _create(client, clerk, USER_A)
+    other = await _create(client, clerk, USER_A, kind="other", label="Art")
+    flat = await _create(client, clerk, USER_A, kind="real_estate", label="Flat")
+
+    for fresh in ("?fresh=1", ""):
+        body = (
+            await client.get(f"/portfolio/holdings/all{fresh}", headers=bearer(clerk, USER_A))
+        ).json()
+        by_type = {b["asset_type"]: b for b in body["buckets"]}
+        assert by_type["UNKNOWN"]["status"] == "ok"
+        assert sorted(h["external_id"] for h in by_type["UNKNOWN"]["holdings"]) == sorted(
+            [gold["id"], other["id"]]
+        )
+        assert [h["external_id"] for h in by_type["RE"]["holdings"]] == [flat["id"]]
+        # The source's own buckets come first, in the order it reported them.
+        assert {b["asset_type"] for b in body["buckets"][-2:]} == {"UNKNOWN", "RE"}
+
+
+async def test_holdings_all_adds_no_bucket_without_manual_rows(
+    client: Any, clerk: rsa.RSAPrivateKey
+) -> None:
+    main.app.dependency_overrides[connector_for_request] = lambda: _NoUnknownConnector()
+    body = (
+        await client.get("/portfolio/holdings/all?fresh=1", headers=bearer(clerk, USER_A))
+    ).json()
+    assert "UNKNOWN" not in {b["asset_type"] for b in body["buckets"]}
+    assert "RE" not in {b["asset_type"] for b in body["buckets"]}
+
+
 async def test_other_asset_types_are_byte_identical(
     client: Any, clerk: rsa.RSAPrivateKey
 ) -> None:
@@ -577,6 +627,50 @@ async def test_the_overview_metrics_see_both_manual_systems(
     ]
     epf = next(h for h in rows if h.asset_type.value == "EPF")
     assert epf.current_value == 850000
+
+
+def _complete_metrics(raw: str) -> dict[str, dict]:
+    import json
+
+    for block in raw.split("\n\n"):
+        lines = block.splitlines()
+        if any(line.startswith("event: complete") for line in lines):
+            data = "".join(line[5:].strip() for line in lines if line.startswith("data:"))
+            return {m["key"]: m for m in json.loads(data)["metrics"]}
+    raise AssertionError("no complete event in stream")
+
+
+async def test_the_overview_totals_include_manual_holdings_consistently(
+    client: Any, clerk: rsa.RSAPrivateKey, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concentration is taken over holding rows and shares off the snapshot's
+    totals; both must describe one portfolio — the dashboard's, manual
+    holdings included."""
+    from api.routes import overview as overview_routes
+
+    monkeypatch.setattr(overview_routes, "_llm_configured", lambda: False)
+
+    async def _metrics() -> dict[str, dict]:
+        response = await client.post(
+            "/portfolio/overview?force=1", headers=bearer(clerk, USER_A)
+        )
+        assert response.status_code == 200, response.text
+        return _complete_metrics(response.text)
+
+    before = await _metrics()
+    await _create(client, clerk, USER_A)  # gold: 400000 at a 250000 basis
+    after = await _metrics()
+
+    def _num(metric: dict) -> float:
+        return float(metric["value"])
+
+    assert _num(after["net_worth"]) == _num(before["net_worth"]) + 400000
+    assert _num(after["current_value"]) == _num(before["current_value"]) + 400000
+    assert _num(after["invested_total"]) == _num(before["invested_total"]) + 250000
+    assert _num(after["pnl"]) == _num(before["pnl"]) + 150000
+    # Equity share's denominator grew with the gold; its numerator did not.
+    assert _num(after["equity_share"]) < _num(before["equity_share"])
+    assert _num(after["holdings_count"]) == _num(before["holdings_count"]) + 1
 
 
 async def test_a_write_discards_todays_saved_overview(

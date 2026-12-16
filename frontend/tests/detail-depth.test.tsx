@@ -271,6 +271,33 @@ describe("per-holding detail dialog", () => {
     expect(screen.getByText("⚠ source caveat")).toBeTruthy();
     expect(screen.queryByText("FD:FD_DEPOSITS")).toBeNull();
   });
+
+  it("lists manual rows in a bucket the snapshot never reported (issue #55)", async () => {
+    vi.mocked(getPortfolioHoldingsAll).mockResolvedValue({
+      buckets: [
+        { asset_type: "MF", status: "ok", holdings: [WITH_BASIS], retry_after: null },
+        {
+          asset_type: "UNKNOWN",
+          status: "ok",
+          holdings: [
+            {
+              ...NO_BASIS,
+              source: "manual",
+              external_id: "abc123",
+              asset_type: "UNKNOWN",
+              asset_type_raw: "GOLD",
+              name: "Gold coins",
+              current_value: "250000.0",
+            },
+          ],
+          retry_after: null,
+        },
+      ],
+    } as never);
+
+    await renderHoldings();
+    expect(await screen.findByText("Gold coins")).toBeTruthy();
+  });
 });
 
 describe("performance windows", () => {
