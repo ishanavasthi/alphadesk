@@ -45,6 +45,13 @@ export default function PortfolioOverviewPage() {
     exclusionsVersion,
   } = usePortfolio();
 
+  // Issue #79: the whole-portfolio sector aggregate rides the snapshot, and the
+  // source can report none for it while the per-asset-type breakdown tool has
+  // plenty. Saying "No buckets reported." there reads as "you own nothing
+  // sectorable", so the card names the limitation instead when it can.
+  const wholeSectorMissing =
+    sectorType === null && sectorSource.length === 0 && drillTypes.length > 0;
+
   return (
     <>
       <Greeting asOf={summary.as_of} pnl={num(adjusted.summary.pnl)} demo={demo} />
@@ -121,7 +128,9 @@ export default function PortfolioOverviewPage() {
             desc={
               sectorType
                 ? `Within ${typeLabel(sectorType)} · fetched on demand`
-                : "Whole portfolio, as the snapshot reports it"
+                : wholeSectorMissing
+                  ? "Whole portfolio · no sector breakdown reported"
+                  : "Whole portfolio, as the snapshot reports it"
             }
           />
           <div className="mb-3 flex flex-wrap gap-1.5">
@@ -149,7 +158,14 @@ export default function PortfolioOverviewPage() {
           {sectorLoading ? (
             <AllocationBarsSkeleton />
           ) : (
-            <AllocationBars slices={sectorSource} />
+            <AllocationBars
+              slices={sectorSource}
+              empty={
+                wholeSectorMissing
+                  ? "The source reports no whole-portfolio sector breakdown. Pick an asset type above to see its sectors."
+                  : undefined
+              }
+            />
           )}
         </Card>
       </div>

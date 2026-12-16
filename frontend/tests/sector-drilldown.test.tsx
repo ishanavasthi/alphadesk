@@ -280,4 +280,38 @@ describe("sector drill-down race guard", () => {
     expect(screen.queryByText("US Technology")).toBeNull();
     expect(screen.queryByText("FD Banks")).toBeNull();
   });
+
+  it("explains an empty whole-portfolio breakdown instead of claiming there are no buckets", async () => {
+    // Issue #79: the snapshot can carry no sector aggregate while the
+    // per-asset-type breakdowns (a different source call) have plenty. The
+    // default tab must not read as "you own nothing sectorable".
+    vi.mocked(getPortfolioSummary).mockResolvedValue({
+      ...SUMMARY,
+      by_sector: [],
+    } as never);
+
+    await renderDashboard();
+
+    expect(screen.queryByText("No buckets reported.")).toBeNull();
+    expect(screen.getByText("Whole portfolio · no sector breakdown reported")).toBeTruthy();
+    expect(screen.getByText(/Pick an asset type above/)).toBeTruthy();
+
+    // And the drill-down still works from that state.
+    await act(async () => {
+      chip("Mutual funds").click();
+    });
+    const mfRequest = pending.get("MF")!;
+    await act(async () => {
+      mfRequest.resolve({
+        source: "stub",
+        asset_type: "MF",
+        by: "sector",
+        as_of: SUMMARY.as_of,
+        currency: "INR",
+        slices: [slice("MF Financials", null, "500000.0")],
+      });
+    });
+    await waitFor(() => expect(screen.getByText("MF Financials")).toBeTruthy());
+    expect(screen.queryByText(/Pick an asset type above/)).toBeNull();
+  });
 });
