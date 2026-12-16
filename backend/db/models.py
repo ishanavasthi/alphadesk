@@ -27,11 +27,13 @@
                        value only the user can state.
     holding_exclusions source holdings the user excluded from every figure
                        (#65's misreported FDs), applied at read time.
+    allocation_targets the user's target share per allocation bucket, and the
+                       band each bucket may drift within (issue #59).
 
 **Cascade semantics.** `broker_links.user_id`, `oauth_pending.user_id`,
 `snapshot_days.user_id`, `watchlist.user_id`, `manual_fds.user_id`,
-`manual_investments.user_id` and
-`holding_exclusions.user_id` are
+`manual_investments.user_id`,
+`holding_exclusions.user_id` and `allocation_targets.user_id` are
 declared `ON DELETE CASCADE` *at the FK level*, as are
 `snapshot_holdings.snapshot_id` and `snapshot_raw.snapshot_id`. Deleting a
 `users` row therefore wipes every dependent row — including the user's entire
@@ -531,7 +533,53 @@ class HoldingExclusion(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
 
 
+# --------------------------------------------------------------------------- #
+# Allocation targets (issue #59)
+# --------------------------------------------------------------------------- #
+class AllocationTarget(SQLModel, table=True):
+    """One bucket's target share of the portfolio, set by the user.
+
+    The bucket vocabulary is the snapshot's own: `bucket_key` is an
+    `AssetType` value, the same string `snapshot_holdings.asset_type` and the
+    dashboard's allocation slices use. Nothing here invents a taxonomy.
+
+    `target_pct` is a share of the readable portfolio in percent (``40`` is
+    40%). `band_pct` is how far the bucket may drift from it before it is an
+    alert; NULL means the reader left it at `services.allocation_targets`'
+    default rather than that there is no band.
+
+    `UNIQUE (user_id, bucket_key)` makes the set a set: one target per bucket,
+    and a PUT replaces it wholesale rather than accumulating rows. `user_id`
+    is a FK onto `users` with `ON DELETE CASCADE`, so L1's delete-my-data
+    removes a person's targets inside Postgres with every other user-keyed
+    table and needs no code of its own.
+    """
+
+    __tablename__ = "allocation_targets"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "bucket_key", name="uq_allocation_targets_user_bucket"
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: str = Field(
+        foreign_key="users.id",
+        ondelete="CASCADE",
+        index=True,
+        max_length=255,
+    )
+    bucket_key: str = Field(max_length=32)
+    #: (5, 2) holds 0.00-100.00 with the two decimals a percentage is read at.
+    target_pct: Decimal = Field(sa_column=Column(Numeric(5, 2), nullable=False))
+    band_pct: Decimal | None = Field(
+        default=None, sa_column=Column(Numeric(5, 2), nullable=True)
+    )
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
 __all__ = [
+    "AllocationTarget",
     "BrokerLink",
     "HoldingExclusion",
     "ManualFd",

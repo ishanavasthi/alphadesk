@@ -2,6 +2,7 @@
 
 import { AiOverview } from "@/components/portfolio/AiOverview";
 import { AllocationBars, AllocationBarsSkeleton } from "@/components/portfolio/AllocationBars";
+import { AllocationTargets } from "@/components/portfolio/AllocationTargets";
 import { CapStrip } from "@/components/portfolio/CapStrip";
 import { Greeting } from "@/components/portfolio/Greeting";
 import { Goal } from "@/components/portfolio/Goal";
@@ -199,6 +200,13 @@ export default function PortfolioOverviewPage() {
             />
           )}
         </Card>
+      </div>
+
+      {/* Right under the allocation it talks about: the mix the reader chose,
+          compared with the latest captured day. Reads only Postgres -- no
+          source call -- and a partial day is never alerted on. */}
+      <div className="mt-4">
+        <AllocationTargets />
       </div>
 
       {demo ? (

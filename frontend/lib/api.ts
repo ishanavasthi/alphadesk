@@ -544,7 +544,7 @@ export class PortfolioError extends Error {
 }
 
 /** Everything `/portfolio/*` speaks. `PATCH`/`DELETE` arrived with card B10. */
-type PortfolioMethod = "GET" | "POST" | "PATCH" | "DELETE";
+type PortfolioMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 interface PortfolioRequest {
   method?: PortfolioMethod;
@@ -1216,6 +1216,99 @@ export function restoreHolding(id: string, signal?: AbortSignal): Promise<void> 
   return portfolioFetch<void>(`/portfolio/exclusions/${encodeURIComponent(id)}`, signal, {
     method: "DELETE",
   });
+}
+
+// --------------------------------------------------------------------------- #
+// Allocation targets and drift (issue #59)
+// --------------------------------------------------------------------------- #
+
+/**
+ * One bucket's target share, as stored.
+ *
+ * `bucket_key` is the snapshot's own bucket vocabulary (an asset-type value).
+ * `band_pct` is what the reader set and may be null; `effective_band_pct` is
+ * the band actually used (5 when they set none), resolved server-side so the
+ * card never re-implements the default.
+ */
+export interface AllocationTarget {
+  bucket_key: string;
+  target_pct: Money;
+  band_pct: Money;
+  effective_band_pct: Money;
+  updated_at: string | null;
+}
+
+export interface AllocationTargetList {
+  targets: AllocationTarget[];
+  /** Why the list is empty when it is empty for a reason (no database). */
+  note: string | null;
+}
+
+/** What one row of a PUT sends. `band_pct` omitted = the default band. */
+export interface AllocationTargetInput {
+  bucket_key: string;
+  target_pct: string;
+  band_pct?: string | null;
+}
+
+/**
+ * A bucket's standing against its target.
+ *
+ * `status` is the only thing that decides an alert:
+ * - `alert`    -- drift is strictly beyond the band;
+ * - `within`   -- at or inside it;
+ * - `unknown`  -- the latest day could not read this bucket (or there is no
+ *                 snapshot). `current_pct` is null, never 0;
+ * - `no_target` -- the bucket was read but the reader set no target for it.
+ *
+ * `cause` is always `"unattributed"` until flow-aware net worth (B1) exists:
+ * a snapshot difference cannot tell a transfer apart from a market move.
+ */
+export type DriftStatus = "alert" | "within" | "unknown" | "no_target";
+
+export interface DriftBucket {
+  bucket_key: string;
+  target_pct: Money;
+  band_pct: string;
+  current_pct: Money;
+  current_value: Money;
+  drift_pct: Money;
+  status: DriftStatus;
+  /** The recorded reason the reading is unknown (`throttled`, `no_snapshot`, …). */
+  partial_reason: string | null;
+  cause: "unattributed";
+}
+
+export interface DriftResponse {
+  /** The captured day compared against, or null when none exists yet. */
+  as_of: string | null;
+  buckets: DriftBucket[];
+  /** Buckets that day failed to read, straight off the snapshot's marker. */
+  partial: Array<{ asset_type: string; reason: string }>;
+  note: string | null;
+  /** The one statement of when cause attribution will exist. Always present. */
+  attribution_note: string;
+}
+
+/** GET /portfolio/targets -- the caller's target set. */
+export function listAllocationTargets(signal?: AbortSignal): Promise<AllocationTargetList> {
+  return portfolioFetch<AllocationTargetList>("/portfolio/targets", signal);
+}
+
+/** PUT /portfolio/targets -- replace the whole set atomically. */
+export function putAllocationTargets(
+  targets: AllocationTargetInput[],
+  signal?: AbortSignal,
+): Promise<AllocationTargetList> {
+  return portfolioFetch<AllocationTargetList>("/portfolio/targets", signal, {
+    method: "PUT",
+    body: { targets },
+  });
+}
+
+/** GET /portfolio/drift -- current vs target per bucket, latest captured day. */
+export function getAllocationDrift(signal?: AbortSignal): Promise<DriftResponse> {
+  return portfolioFetch<DriftResponse>("/portfolio/drift", signal);
 }
 
 // --------------------------------------------------------------------------- #

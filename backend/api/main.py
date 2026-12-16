@@ -51,6 +51,7 @@ from api.routes.internal import router as internal_router  # noqa: E402
 from api.routes.manual_fd import router as manual_fd_router  # noqa: E402
 from api.routes.manual_investment import router as manual_investment_router  # noqa: E402
 from api.routes.exclusions import router as exclusions_router  # noqa: E402
+from api.routes.allocation_targets import router as allocation_targets_router  # noqa: E402
 from api.routes.overview import router as overview_router  # noqa: E402
 from api.routes.portfolio import evict_connector  # noqa: E402
 from api.routes.portfolio import router as portfolio_router  # noqa: E402
@@ -202,6 +203,12 @@ app.include_router(manual_investment_router)
 # the overview, and by the dashboard to the live totals. Same write posture as
 # /portfolio/fds. See `api/routes/exclusions.py`.
 app.include_router(exclusions_router)
+
+# /portfolio/targets + /portfolio/drift — the user's target allocation and how
+# far the latest captured day has drifted from it (issue #59). Reads degrade
+# with a note, the write refuses (503) without a database, and a partial day is
+# never alerted on. See `api/routes/allocation_targets.py`.
+app.include_router(allocation_targets_router)
 
 # DELETE /account — the DPDP "delete my data" surface (card L1): revoke the
 # broker token upstream first, then cascade-delete the user and every row they
