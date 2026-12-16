@@ -4,7 +4,7 @@ Our own MF reference database, so sub-category / AMC / plan / ISIN / dated NAV
 stop depending on a vendor that does not publish them. Cross-user market data:
 no `user_id`, and deliberately outside `DELETE /account`'s cascade.
 
-## Tables (migration `0010_fund_reference_and_nav`)
+## Tables (migration `0012_fund_reference_and_nav`)
 
 | Table | Key | What it holds |
 | --- | --- | --- |

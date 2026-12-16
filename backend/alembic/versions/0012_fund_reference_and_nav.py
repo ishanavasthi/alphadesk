@@ -16,8 +16,8 @@ not delete the fund universe everyone else is grouped against.
 history that cannot be re-acquired, and an FK cascade from a rebuildable
 reference table would be able to erase it.
 
-Revision ID: 0010
-Revises: 0009
+Revision ID: 0012
+Revises: 0011
 Create Date: 2026-12-16
 
 """
@@ -29,8 +29,8 @@ import sqlalchemy as sa
 import sqlmodel
 from alembic import op
 
-revision: str = '0010'
-down_revision: str | None = '0009'
+revision: str = '0012'
+down_revision: str | None = '0011'
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
