@@ -31,6 +31,7 @@ from api.routes.portfolio import connector_factory as connector_factory_dep
 from portfolio.connectors import PortfolioConnector
 from services import portfolio_cache
 from services.amfi import NavFileRejected, fetch_nav_all, ingest_nav_all
+from tools.ind_money_auth import purge_expired_pending
 from services.snapshots import (
     RAW_RETENTION_DAYS,
     capture_all,
@@ -235,9 +236,10 @@ async def prune(
     ),
     session: Optional[AsyncSession] = Depends(optional_session),
 ) -> dict[str, Any]:
-    """Drop raw payloads past their retention window, and stale cache rows.
+    """Drop raw payloads past their retention window, stale cache rows, and
+    expired OAuth login state.
 
-    Only `snapshot_raw` and `portfolio_cache`. The daily totals and normalized
+    Only `snapshot_raw`, `portfolio_cache` and `oauth_pending`. The daily totals and normalized
     holdings are kept forever — they are small, they are the actual history, and
     unlike the raw payloads they can never be re-acquired.
 
@@ -245,17 +247,30 @@ async def prune(
     ``days``: it is derived data whose rows are worthless the moment they are
     outside their read window, and deleting one costs at most a single source
     call the next time somebody asks.
+
+    `oauth_pending` rows are swept on their own 10-minute TTL
+    (``STATE_TTL_SECONDS``): past it a row can never complete a login, it only
+    holds an encrypted client secret and a PKCE verifier. ``oauth_pending_deleted``
+    is additive to the response; older readers ignore it.
     """
     database = _require_database(session)
     deleted = await prune_raw(database, days=days)
     cache_deleted = await portfolio_cache.prune(database)
+    pending_deleted = await purge_expired_pending(database)
     log.info(
-        "prune: deleted %d snapshot_raw rows older than %d days, %d cache rows",
+        "prune: deleted %d snapshot_raw rows older than %d days, %d cache rows, "
+        "%d expired oauth_pending rows",
         deleted,
         days,
         cache_deleted,
+        pending_deleted,
     )
-    return {"deleted": deleted, "days": days, "cache_deleted": cache_deleted}
+    return {
+        "deleted": deleted,
+        "days": days,
+        "cache_deleted": cache_deleted,
+        "oauth_pending_deleted": pending_deleted,
+    }
 
 
 __all__ = ["CRON_SECRET_ENV", "CRON_SECRET_HEADER", "router"]

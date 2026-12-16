@@ -33,14 +33,17 @@ export const CONSENT_NEVER: readonly string[] = [
   "No advice. Everything shown is descriptive analytics, not a recommendation.",
 ];
 
+/** The server-side `oauth_pending` state TTL (`STATE_TTL_SECONDS`). */
+export const SERVER_STATE_TTL_MS = 10 * 60 * 1000;
+
 /**
  * How long a prefetched authorization URL is reused.
  *
- * Matches the server-side `oauth_pending` state TTL: after ten minutes the URL
- * can no longer complete, so Agree fetches a fresh one instead of sending the
- * reader to a dead IND Money page.
+ * Deliberately shorter than the server's ten-minute state TTL: the state has to
+ * survive the IND Money login *after* Agree too, so a URL reused at minute 9:59
+ * would die on the callback. Past this, Agree fetches a fresh one.
  */
-export const AUTH_URL_TTL_MS = 10 * 60 * 1000;
+export const AUTH_URL_TTL_MS = 8 * 60 * 1000;
 
 /**
  * Drive an OAuth start through a consent screen.
@@ -51,7 +54,8 @@ export const AUTH_URL_TTL_MS = 10 * 60 * 1000;
  *
  * The prefetched URL (and any in-flight request) is kept across open/cancel
  * cycles, so re-opening the screen does not register a new client or write
- * another `oauth_pending` row. Cancel never navigates; Agree waits for an
+ * another `oauth_pending` row. It is dropped once Agree uses it (single use) or
+ * after {@link AUTH_URL_TTL_MS}. Cancel never navigates; Agree waits for an
  * in-flight request or retries a failed one.
  */
 export function useLinkConsent(): {
@@ -119,6 +123,10 @@ export function useLinkConsent(): {
       // Cancel may have closed the screen while we waited.
       if (proceedRef.current !== proceed) return;
       proceedRef.current = null;
+      // Single use: the server consumes the state on the callback, so this URL
+      // must never be offered again (e.g. after the user comes back from IND
+      // Money without finishing and presses Connect a second time).
+      if (cachedUrlRef.current?.url === url) cachedUrlRef.current = null;
       setOpen(false);
       proceed(url);
     } catch (err) {

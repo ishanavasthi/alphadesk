@@ -31,6 +31,7 @@ import {
   AUTH_URL_TTL_MS,
   CONSENT_NEVER,
   CONSENT_READS,
+  SERVER_STATE_TTL_MS,
   useLinkConsent,
 } from "@/components/consent/LinkConsent";
 
@@ -170,6 +171,60 @@ describe("the screen prepares the authorization URL (#92)", () => {
 
     await waitFor(() => expect(navigated).toEqual([AUTHORIZE_URL]));
     expect(startAuthLogin).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("a prepared URL is not reused past its usefulness", () => {
+  function renderHarness() {
+    const navigated: string[] = [];
+    render(<Harness onNavigate={(url) => navigated.push(url)} />);
+    return navigated;
+  }
+
+  it("expires well before the server's state TTL, leaving time to log in", () => {
+    expect(AUTH_URL_TTL_MS).toBeLessThan(SERVER_STATE_TTL_MS);
+    expect(SERVER_STATE_TTL_MS - AUTH_URL_TTL_MS).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it("reuses the URL just inside the client TTL", async () => {
+    const realNow = Date.now.bind(Date);
+    let offset = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => realNow() + offset);
+
+    const navigated = renderHarness();
+    fireEvent.click(screen.getByText("open"));
+    await waitFor(() => expect(startAuthLogin).toHaveBeenCalledTimes(1));
+
+    offset = AUTH_URL_TTL_MS - 1000;
+    fireEvent.click(screen.getByText(/Agree & connect/i));
+
+    await waitFor(() => expect(navigated).toEqual([AUTHORIZE_URL]));
+    expect(startAuthLogin).toHaveBeenCalledTimes(1);
+  });
+
+  it("is single use: after Agree, the next open fetches a fresh URL", async () => {
+    startAuthLogin
+      .mockResolvedValueOnce("https://broker.example/authorize?state=one")
+      .mockResolvedValueOnce("https://broker.example/authorize?state=two");
+    const navigated = renderHarness();
+
+    fireEvent.click(screen.getByText("open"));
+    await waitFor(() => expect(startAuthLogin).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByText(/Agree & connect/i));
+    await waitFor(() =>
+      expect(navigated).toEqual(["https://broker.example/authorize?state=one"]),
+    );
+
+    // The user came back without finishing and pressed Connect again.
+    fireEvent.click(screen.getByText("open"));
+    await waitFor(() => expect(startAuthLogin).toHaveBeenCalledTimes(2));
+    fireEvent.click(screen.getByText(/Agree & connect/i));
+    await waitFor(() =>
+      expect(navigated).toEqual([
+        "https://broker.example/authorize?state=one",
+        "https://broker.example/authorize?state=two",
+      ]),
+    );
   });
 });
 
