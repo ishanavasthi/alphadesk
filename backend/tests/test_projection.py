@@ -130,6 +130,8 @@ def test_monthly_rate_compounds_to_the_annual_assumption() -> None:
         {"corpus": Decimal("0"), "cagr_pct": Decimal("10"), "years": MAX_YEARS + 1},
         {"corpus": Decimal("0"), "cagr_pct": Decimal("-100")},
         {"corpus": Decimal("0"), "cagr_pct": Decimal("101")},
+        {"corpus": Decimal("1e30"), "cagr_pct": Decimal("10")},
+        {"corpus": Decimal("0"), "cagr_pct": Decimal("10"), "monthly_contribution": Decimal("1e30")},
     ],
 )
 def test_impossible_assumptions_are_refused(kwargs: dict) -> None:

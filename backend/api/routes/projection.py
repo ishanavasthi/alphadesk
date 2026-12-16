@@ -20,7 +20,7 @@ from __future__ import annotations
 from decimal import Decimal
 from typing import Any
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.routes.portfolio import _num, portfolio_identity
@@ -28,7 +28,11 @@ from portfolio.models import CURRENCY
 from portfolio.projection import (
     CONTRIBUTION_TIMING,
     LABEL,
+    MAX_AMOUNT,
+    MAX_CAGR_PCT,
     MAX_YEARS,
+    MIN_CAGR_PCT,
+    ProjectionError,
     project,
 )
 
@@ -48,11 +52,11 @@ class ProjectionRequest(BaseModel):
     #: Today's corpus in INR. Required: the arithmetic has nothing to start from
     #: without it, and defaulting to zero would draw a real-looking line from
     #: nothing.
-    corpus: Decimal = Field(ge=0)
+    corpus: Decimal = Field(ge=0, le=MAX_AMOUNT)
     #: The assumed annual growth, as a percent (8, 12, 15, ...).
-    cagr_pct: Decimal = Field(gt=-100, le=100)
+    cagr_pct: Decimal = Field(gt=MIN_CAGR_PCT, le=MAX_CAGR_PCT)
     #: SIP-style monthly contribution. Zero is a valid lump-sum scenario.
-    monthly_contribution: Decimal = Field(default=Decimal(0), ge=0)
+    monthly_contribution: Decimal = Field(default=Decimal(0), ge=0, le=MAX_AMOUNT)
     years: int = Field(default=10, ge=1, le=MAX_YEARS)
 
 
@@ -67,12 +71,15 @@ async def projection(
     surface. `series[i]` carries the projected value, the contributions made by
     then, and the part of it the assumed return produced.
     """
-    result = project(
-        corpus=body.corpus,
-        cagr_pct=body.cagr_pct,
-        monthly_contribution=body.monthly_contribution,
-        years=body.years,
-    )
+    try:
+        result = project(
+            corpus=body.corpus,
+            cagr_pct=body.cagr_pct,
+            monthly_contribution=body.monthly_contribution,
+            years=body.years,
+        )
+    except ProjectionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return {
         "currency": CURRENCY,
         # The framing, machine-readable and human-readable, on every response.

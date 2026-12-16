@@ -26,7 +26,7 @@ result.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal, localcontext
+from decimal import Decimal, DecimalException, localcontext
 
 #: Working precision for the monthly rate and every step of the walk. Wide
 #: enough that the paise rounding below is the only visible rounding.
@@ -42,6 +42,10 @@ MONTHS_PER_YEAR = 12
 MAX_YEARS = 40
 MIN_CAGR_PCT = Decimal("-99")
 MAX_CAGR_PCT = Decimal("100")
+#: Ceiling on the corpus and on the monthly contribution: ₹1 lakh crore, far
+#: past any personal portfolio. It keeps the worst case (100% a year for 40
+#: years) inside ``PRECISION`` digits at paise.
+MAX_AMOUNT = Decimal("1000000000000")
 
 #: The one sentence every surface showing this series must carry. Defined here
 #: so the API and its tests assert on the same string the card renders.
@@ -89,9 +93,10 @@ class Projection:
 def monthly_rate(cagr_pct: Decimal) -> Decimal:
     """The monthly rate that compounds to ``cagr_pct`` over a year.
 
-    Raises :class:`ProjectionError` outside ``(-100, 100]``: at -100% the
-    corpus is gone and the compounding base is zero; beyond that the
-    arithmetic stops describing anything a person could have meant.
+    Raises :class:`ProjectionError` outside ``(MIN_CAGR_PCT, MAX_CAGR_PCT]``:
+    at -100% the corpus is gone and the compounding base is zero; near it and
+    beyond 100% the arithmetic stops describing anything a person could have
+    meant. The request schema uses the same constants.
     """
     if not MIN_CAGR_PCT < cagr_pct <= MAX_CAGR_PCT:
         raise ProjectionError(
@@ -119,17 +124,32 @@ def project(
     documented ranges; a zero corpus, zero contribution or zero assumption is
     a valid scenario and answers plainly.
     """
-    if corpus < 0:
-        raise ProjectionError(f"corpus cannot be negative; got {corpus}")
-    if monthly_contribution < 0:
+    if not 0 <= corpus <= MAX_AMOUNT:
+        raise ProjectionError(f"corpus must be between 0 and {MAX_AMOUNT}; got {corpus}")
+    if not 0 <= monthly_contribution <= MAX_AMOUNT:
         raise ProjectionError(
-            f"monthly_contribution cannot be negative; got {monthly_contribution}"
+            f"monthly_contribution must be between 0 and {MAX_AMOUNT}; "
+            f"got {monthly_contribution}"
         )
     if not 1 <= years <= MAX_YEARS:
         raise ProjectionError(f"years must be between 1 and {MAX_YEARS}; got {years}")
 
     rate = monthly_rate(cagr_pct)
+    try:
+        return _walk(corpus, cagr_pct, monthly_contribution, years, rate)
+    except DecimalException as exc:
+        # Belt and braces behind the bounds above: an answer too large to
+        # carry at paise is a bad assumption, never a crash.
+        raise ProjectionError("the projected value is too large to compute") from exc
 
+
+def _walk(
+    corpus: Decimal,
+    cagr_pct: Decimal,
+    monthly_contribution: Decimal,
+    years: int,
+    rate: Decimal,
+) -> Projection:
     with localcontext() as ctx:
         ctx.prec = PRECISION
         one = Decimal(1)
@@ -164,7 +184,10 @@ def project(
 __all__ = [
     "CONTRIBUTION_TIMING",
     "LABEL",
+    "MAX_AMOUNT",
+    "MAX_CAGR_PCT",
     "MAX_YEARS",
+    "MIN_CAGR_PCT",
     "Projection",
     "ProjectionError",
     "ProjectionPoint",

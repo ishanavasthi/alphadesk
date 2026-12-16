@@ -103,6 +103,15 @@ def test_negative_assumption_is_accepted_and_declines(client: TestClient) -> Non
         {"corpus": "-1"},
         {"monthly_contribution": "-1"},
         {"cagr_pct": "-100"},
+        # The schema and the arithmetic agree on the floor: (-100, -99] is a
+        # 422 at the boundary, not a 500 from the module's own check.
+        {"cagr_pct": "-99.5"},
+        {"cagr_pct": "-99"},
+        {"cagr_pct": "100.01"},
+        # Huge amounts are bounded rather than overflowing the paise rounding.
+        {"corpus": "1e30"},
+        {"monthly_contribution": "1e30"},
+        {"corpus": "1000000000000.01"},
         {"years": 0},
         {"years": 41},
         {"cagr": "12"},  # extra="forbid": a typo is a 422, not a silent default
@@ -111,6 +120,21 @@ def test_negative_assumption_is_accepted_and_declines(client: TestClient) -> Non
 def test_out_of_range_assumptions_are_422(client: TestClient, patch: dict) -> None:
     response = client.post("/portfolio/projection", json={**BODY, **patch})
     assert response.status_code == 422
+
+
+def test_largest_allowed_scenario_still_answers(client: TestClient) -> None:
+    """The worst case the bounds allow (max amounts, 100%, 40y) computes."""
+    from portfolio.projection import MAX_AMOUNT
+
+    body = {
+        "corpus": str(MAX_AMOUNT),
+        "cagr_pct": "100",
+        "monthly_contribution": str(MAX_AMOUNT),
+        "years": 40,
+    }
+    response = client.post("/portfolio/projection", json=body)
+    assert response.status_code == 200
+    assert len(response.json()["series"]) == 41
 
 
 def test_gate_rejects_anonymous(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
