@@ -68,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.cookiejar
 import json
 import contextvars
 import logging
@@ -149,15 +150,46 @@ _EXPIRY_SKEW_SECONDS = 60
 #: TCP + TLS handshake against the same authorization server. One client keeps
 #: the connection pool (and its TLS session) warm across the whole login dance
 #: and across requests.
+#:
+#: The client is shared by **every user's** OAuth calls, so it must carry no
+#: per-caller state: its cookie jar never stores anything (`_NoCookieJar`), or a
+#: cookie the authorization server set during one user's token exchange would be
+#: sent on the next user's.
 _http: Optional[httpx.AsyncClient] = None
+
+
+class _NoCookieJar(http.cookiejar.CookieJar):
+    """A cookie jar that drops every cookie it is given.
+
+    httpx has no switch to turn cookies off; it stores each response's
+    ``Set-Cookie`` through ``extract_cookies`` and sends what the jar holds.
+    Refusing at the jar (every way a cookie can get in) keeps it empty.
+    """
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        return None
+
+    def set_cookie_if_ok(self, cookie: http.cookiejar.Cookie, request: Any) -> None:
+        return None
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
 
 
 def _http_client() -> httpx.AsyncClient:
     """The shared IND Money HTTP client, created on first use."""
     global _http
     if _http is None:
-        _http = httpx.AsyncClient(timeout=20)
+        _http = httpx.AsyncClient(timeout=20, cookies=_NoCookieJar())
     return _http
+
+
+async def aclose_http_client() -> None:
+    """Close the shared HTTP client (app shutdown). Safe to call when unused."""
+    global _http
+    client, _http = _http, None
+    if client is not None:
+        await client.aclose()
 
 
 def reset_http_client() -> None:
@@ -1475,6 +1507,7 @@ __all__ = [
     "MCPAuthError",
     "MCPAuthInvalid",
     "OAuthStateError",
+    "aclose_http_client",
     "ambient_user_id",
     "auth_status",
     "begin_login",

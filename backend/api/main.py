@@ -90,9 +90,15 @@ async def _lifespan(_app: FastAPI):
     # Pooled IND Money MCP sessions (`tools/mcp_sessions.py`) each hold an open
     # connection and a server-side session. Close them on shutdown so a redeploy
     # ends them with a DELETE rather than leaving them to the server's timeout.
+    # The shared OAuth HTTP client (`tools/ind_money_auth.py`) keeps a
+    # connection pool open; close it too, even if the sessions above fail to.
+    from tools.ind_money_auth import aclose_http_client
     from tools.mcp_sessions import aclose_all
 
-    await aclose_all()
+    try:
+        await aclose_all()
+    finally:
+        await aclose_http_client()
 
 
 app = FastAPI(title="AlphaDesk", version="0.1.0", lifespan=_lifespan)

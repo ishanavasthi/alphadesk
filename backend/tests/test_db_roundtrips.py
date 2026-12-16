@@ -163,7 +163,7 @@ async def test_portfolio_summary_hydrates_auth_on_the_request_session(
         "market_cap": [],
     }
 
-    async def fake_call(tool: str, arguments: Any, token: str) -> Any:
+    async def fake_call(tool: str, arguments: Any, token: str, **_: Any) -> Any:
         return snapshot_payload
 
     monkeypatch.setattr(ind_money, "_call_mcp_tool", fake_call)

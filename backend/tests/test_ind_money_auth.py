@@ -696,3 +696,75 @@ def test_http_client_is_shared_across_calls() -> None:
         auth.reset_http_client()
     assert auth._http_client() is not first
     auth.reset_http_client()
+
+
+async def test_the_shared_client_never_carries_one_users_cookie_to_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `Set-Cookie` from the auth server must not ride on the next caller's request."""
+    import httpx
+
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            json={"access_token": "acc"},
+            headers=[
+                ("set-cookie", "sid=user-a-session; Path=/"),
+                ("set-cookie", "lb=node-1; Domain=mcp.indmoney.com; Path=/"),
+            ],
+        )
+
+    real_client = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    auth.reset_http_client()
+    client = auth._http_client()
+    try:
+        await client.post(f"{ISSUER}/token", data={"user": "a"})
+        await client.post(f"{ISSUER}/token", data={"user": "b"})
+        client.cookies.set("forced", "1", domain="mcp.indmoney.com")
+        await client.get(f"{ISSUER}/.well-known/oauth-authorization-server")
+    finally:
+        await auth.aclose_http_client()
+    assert seen == [None, None, None]
+    assert len(client.cookies.jar) == 0
+
+
+async def test_aclose_http_client_closes_and_forgets_the_shared_client() -> None:
+    client = auth._http_client()
+    await auth.aclose_http_client()
+    assert client.is_closed
+    assert auth._http_client() is not client
+    await auth.aclose_http_client()
+    await auth.aclose_http_client()  # nothing open: a no-op, not an error
+
+
+def test_app_shutdown_closes_the_shared_http_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app lifespan closes the OAuth client, even if closing MCP sessions fails."""
+    from fastapi.testclient import TestClient
+
+    import api.main as main
+    from tools import mcp_sessions
+
+    closed: list[str] = []
+
+    async def failing_aclose_all(timeout: float = 5.0) -> None:
+        closed.append("sessions")
+        raise RuntimeError("boom")
+
+    async def fake_aclose_http_client() -> None:
+        closed.append("http")
+
+    monkeypatch.setattr(mcp_sessions, "aclose_all", failing_aclose_all)
+    monkeypatch.setattr(auth, "aclose_http_client", fake_aclose_http_client)
+    with pytest.raises(RuntimeError, match="boom"):
+        with TestClient(main.app):
+            assert closed == []
+    assert closed == ["sessions", "http"]
