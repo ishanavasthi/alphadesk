@@ -54,6 +54,24 @@ describe("dark mode", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("reads status colour off the tokens, never a Tailwind palette name", () => {
+    const palette =
+      /\b(?:text|bg|border|ring|fill|stroke|from|via|to|divide|outline|decoration|shadow)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-\d{2,3}\b/;
+    const out: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir)) {
+        const full = path.join(dir, entry);
+        if (statSync(full).isDirectory()) walk(full);
+        else if (EXTENSIONS.has(path.extname(entry)) && palette.test(readFileSync(full, "utf8")))
+          out.push(path.relative(ROOT, full));
+      }
+    };
+    walk(path.join(ROOT, "app"));
+    walk(path.join(ROOT, "components"));
+    // e.g. text-[var(--adp-bad)] or bg-[var(--adp-bad)], from portfolio.css
+    expect(out, "use a --adp-* token such as --adp-bad, --adp-good or --adp-warn-ink").toEqual([]);
+  });
+
   it("re-points every light token in the dark block", () => {
     const css = readFileSync(CSS, "utf8");
     const light = declaredTokens(css, "[data-adp] {");

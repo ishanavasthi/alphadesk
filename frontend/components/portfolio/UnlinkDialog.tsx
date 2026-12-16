@@ -81,7 +81,7 @@ export function UnlinkDialog({
               : "AlphaDesk stops reading your holdings and deletes the stored connection. Your saved snapshots and watchlist stay. You can reconnect any time."}
           </DialogDescription>
         </DialogHeader>
-        {error ? <p className="text-[13px] text-red-500">{error}</p> : null}
+        {error ? <p className="text-[13px] text-[var(--adp-bad)]">{error}</p> : null}
         <DialogFooter>
           {caveat ? (
             <button
@@ -105,7 +105,7 @@ export function UnlinkDialog({
                 type="button"
                 onClick={() => void onUnlink()}
                 disabled={busy}
-                className="rounded-md bg-red-600 px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
               >
                 {busy ? "Disconnecting…" : "Unlink"}
               </button>

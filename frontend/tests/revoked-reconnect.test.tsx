@@ -12,14 +12,15 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { unlinkIndMoney } = vi.hoisted(() => ({
+const { unlinkIndMoney, startAuthLogin } = vi.hoisted(() => ({
   unlinkIndMoney: vi.fn(async () => ({
     status: "unlinked" as const,
     upstream_revoked: true,
   })),
+  startAuthLogin: vi.fn(async () => "https://broker.example/authorize"),
 }));
 
-vi.mock("@/lib/api", () => ({ unlinkIndMoney }));
+vi.mock("@/lib/api", () => ({ unlinkIndMoney, startAuthLogin }));
 
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 import { PortfolioTopBar } from "@/components/portfolio/PortfolioTopBar";

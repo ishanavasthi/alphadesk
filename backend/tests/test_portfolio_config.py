@@ -177,3 +177,33 @@ def test_inert_tracer_ignores_every_callback_category() -> None:
         "ignore_custom_event",
     ):
         assert getattr(handler, flag) is True, f"{flag} is not set"
+
+
+def test_the_portfolio_graph_is_only_invoked_through_its_traced_off_wrappers() -> None:
+    """Only ``graph/portfolio_graph.py`` touches ``alphaDesk_portfolio_graph``.
+
+    ``run_overview_graph`` and ``overview_stream`` attach
+    ``portfolio_runnable_config``; a direct ``ainvoke`` elsewhere would not.
+    """
+    import ast
+    import pathlib
+
+    backend = pathlib.Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for path in sorted(backend.rglob("*.py")):
+        rel = path.relative_to(backend).as_posix()
+        if rel.startswith(("tests/", "alembic/")) or path.name == "portfolio_graph.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), filename=rel)):
+            names = (
+                [node.id] if isinstance(node, ast.Name)
+                else [node.attr] if isinstance(node, ast.Attribute)
+                else [a.name for a in node.names] if isinstance(node, ast.ImportFrom)
+                else []
+            )
+            if "alphaDesk_portfolio_graph" in names:
+                offenders.append(f"{rel}:{node.lineno}")
+    assert not offenders, (
+        "call graph.portfolio_graph.run_overview_graph() or overview_stream(), "
+        f"which keep LangSmith off holdings data: {offenders}"
+    )

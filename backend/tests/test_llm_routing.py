@@ -334,3 +334,23 @@ def test_every_lab_structured_call_site_goes_through_the_helper() -> None:
         if path.name != "llm.py" and "with_structured_output" in path.read_text()
     ]
     assert not offenders, f"call agents.llm.structured() instead: {offenders}"
+
+
+def test_agents_reach_a_model_only_through_the_family_helpers() -> None:
+    """Outside ``agents/llm.py`` nothing calls ``get_chat_llm`` directly.
+
+    The overview goes through ``get_overview_llm()`` and each Lab agent through
+    ``get_lab_llm()``, because those apply the family's own env vars. A direct
+    call silently bypasses the routing this file pins.
+    """
+    import pathlib
+
+    backend = pathlib.Path(__file__).resolve().parent.parent
+    offenders = [
+        path.relative_to(backend).as_posix()
+        for path in backend.rglob("*.py")
+        if path.relative_to(backend).parts[0] not in {"tests", "alembic"}
+        and path.name != "llm.py"
+        and "get_chat_llm" in path.read_text()
+    ]
+    assert not offenders, f"use get_overview_llm() or get_lab_llm() instead: {offenders}"

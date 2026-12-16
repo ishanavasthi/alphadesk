@@ -17,3 +17,4 @@ pytest-asyncio==1.4.0
 # session-fixture teardown that only surfaced under random order). Pinned so CI
 # actually runs the ordering the guarantee was validated against.
 pytest-randomly==4.1.0
+hypothesis==6.177.0
