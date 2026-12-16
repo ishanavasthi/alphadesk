@@ -74,8 +74,9 @@ file at every card completion and gate. Newest facts win; keep entries terse.
   move would be lost) until it is deliberately deleted.
 - **Nightly snapshot trigger: Cloudflare Worker `alphadesk-snapshot-cron`
   (primary, since 2026-11-21, #95)** on the operator's Cloudflare account,
-  crons `15 18 * * *` / `30 19 * * *` / `45 19 * * SUN` (UTC), Worker secret
-  `CRON_SECRET`. Deploy: `cd infra/snapshot-cron && npx wrangler deploy` with a
+  crons `15 18 * * *` / `30 19 * * *` (UTC) — the 01:00 retry also runs the
+  nightly prune (#96) — Worker secret `CRON_SECRET`. Deploy:
+  `cd infra/snapshot-cron && npx wrangler deploy` with a
   `CLOUDFLARE_API_TOKEN` (Edit Workers template; wrangler's interactive login
   does not work in agent sessions). Logs: dashboard → Workers → the Worker →
   Logs. `.github/workflows/snapshot.yml` is the backup and skips scheduled

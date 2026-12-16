@@ -11,21 +11,25 @@
 // workflow: retry only what a retry can fix, and fail loudly otherwise, because
 // a missed snapshot cannot be backfilled.
 //
+// **Two crons, not three (#96).** The 01:00 retry also does the nightly prune,
+// after the snapshot, so the Worker needs 2 of the account's 5 free cron
+// triggers instead of 3. The 23:45 primary never prunes.
+//
 // Everything with a side effect (fetch, sleep, the clock, logging) is injected,
 // so test/run.test.js can drive it on a virtual clock.
 
-/** 23:45 IST primary and 01:00 IST retry — both attributed to the same IST day. */
-export const CAPTURE_CRONS = ["15 18 * * *", "30 19 * * *"];
-/**
- * Sunday 01:15 IST: drop snapshot_raw payloads older than 90 days.
- * `SUN`, not `0`: Cloudflare numbers weekdays 1-7 with 1 = Sunday and rejects
- * `0` (GitHub's workflow uses `0`, which is Sunday there).
- */
-export const PRUNE_CRON = "45 19 * * SUN";
+const PRIMARY_CRON = "15 18 * * *"; // 23:45 IST
+const RETRY_CRON = "30 19 * * *"; // 01:00 IST, same attributed day
+/** Both capture crons; only the retry also cleans up. */
+export const CAPTURE_CRONS = [PRIMARY_CRON, RETRY_CRON];
 
 // Budgets. Cloudflare kills a scheduled invocation at 15 minutes of wall time,
 // so the worst case is computed, not guessed (and pinned by a test):
 //   wake 240 s + one 20 s overrun + 3 x 170 s + 15 + 30 s backoff = 815 s.
+// The retry's prune only starts when PRUNE_TIMEOUT_SECONDS + PRUNE_MARGIN_SECONDS
+// of that budget remain, so a capture that expensive skips it instead of
+// crossing the limit.
+export const CRON_WALL_BUDGET_SECONDS = 15 * 60;
 export const WAKE_BUDGET_SECONDS = 240;
 export const WAKE_FETCH_TIMEOUT_SECONDS = 20;
 export const WAKE_SLEEP_SECONDS = 10;
@@ -33,6 +37,7 @@ export const TRIGGER_ATTEMPTS = 3;
 export const TRIGGER_TIMEOUT_SECONDS = 170;
 export const TRIGGER_BACKOFF_SECONDS = [15, 30];
 export const PRUNE_TIMEOUT_SECONDS = 120;
+export const PRUNE_MARGIN_SECONDS = 30;
 
 const defaultDeps = {
   fetch: (...args) => fetch(...args),
@@ -44,11 +49,11 @@ const defaultDeps = {
 /** Run the job for the cron expression that fired. Resolves with a summary, throws on failure. */
 export async function runScheduled(cron, env, deps = {}) {
   const d = { ...defaultDeps, ...deps };
+  const startedAt = d.now();
   const root = (env.BACKEND_URL || "").replace(/\/+$/, "");
   const secret = env.CRON_SECRET || "";
 
-  const isCapture = CAPTURE_CRONS.includes(cron);
-  if (!isCapture && cron !== PRUNE_CRON) {
+  if (!CAPTURE_CRONS.includes(cron)) {
     throw new Error(`Unknown cron "${cron}" — nothing was run.`);
   }
   const missing = [!root && "BACKEND_URL", !secret && "CRON_SECRET"].filter(Boolean);
@@ -56,20 +61,17 @@ export async function runScheduled(cron, env, deps = {}) {
     throw new Error(`Not configured: ${missing.join(", ")}. Nothing was run.`);
   }
 
-  if (isCapture) {
-    const awake = await wake(root, d);
-    if (!awake) {
-      throw new Error(
-        `Backend never answered 200 within ${WAKE_BUDGET_SECONDS}s (${root}/). ` +
-          "Nothing was captured; tonight's data depends on the retry.",
-      );
-    }
-    return capture(root, secret, d);
+  const awake = await wake(root, d);
+  if (!awake) {
+    throw new Error(
+      `Backend never answered 200 within ${WAKE_BUDGET_SECONDS}s (${root}/). ` +
+        "Nothing was captured; tonight's data depends on the retry.",
+    );
   }
-
-  // Retention is housekeeping: try to wake, but prune either way.
-  await wake(root, d);
-  return prune(root, secret, d);
+  const summary = await capture(root, secret, d);
+  // Only the 01:00 retry cleans up; the 23:45 primary leaves retention to it.
+  if (cron !== RETRY_CRON) return summary;
+  return { ...summary, cleanup: await cleanup(root, secret, d, startedAt) };
 }
 
 async function wake(root, d) {
@@ -133,6 +135,32 @@ async function capture(root, secret, d) {
   throw new Error(`Snapshot trigger failed after ${TRIGGER_ATTEMPTS} attempts (${url}).`);
 }
 
+/**
+ * The cleanup that rides on the 01:00 retry (#96): prune raw payloads > 90 days.
+ *
+ * It runs only after the snapshot step finished, and only if the invocation has
+ * PRUNE_TIMEOUT_SECONDS + PRUNE_MARGIN_SECONDS left; otherwise it logs the skip
+ * and the next night catches up (retention is idempotent housekeeping). A
+ * failed prune fails the run with a message that names the cleanup, so it can
+ * never be read as a snapshot failure.
+ */
+async function cleanup(root, secret, d, startedAt) {
+  const remaining = CRON_WALL_BUDGET_SECONDS - (d.now() - startedAt) / 1000;
+  const needed = PRUNE_TIMEOUT_SECONDS + PRUNE_MARGIN_SECONDS;
+  if (remaining < needed) {
+    d.log(
+      `prune skipped: ${Math.floor(remaining)}s left of the ${CRON_WALL_BUDGET_SECONDS}s cron ` +
+        `budget, need ${needed}s (${PRUNE_TIMEOUT_SECONDS}s prune + ${PRUNE_MARGIN_SECONDS}s margin)`,
+    );
+    return { skipped: true, remaining_seconds: Math.floor(remaining) };
+  }
+  try {
+    return { skipped: false, result: await prune(root, secret, d) };
+  } catch (err) {
+    throw new Error(`Cleanup (prune) failed after the snapshot succeeded: ${err?.message || err}`);
+  }
+}
+
 async function prune(root, secret, d) {
   const url = `${root}/internal/prune?days=90`;
   let status = 0;
@@ -150,7 +178,7 @@ async function prune(root, secret, d) {
   }
   d.log(`prune: HTTP ${status}`, JSON.stringify(body));
   if (status !== 200) throw new Error(`Prune failed (${status}).`);
-  return { kind: "prune", result: body };
+  return body;
 }
 
 async function statusOf(d, url, init, timeoutSeconds) {

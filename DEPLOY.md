@@ -195,10 +195,10 @@ ensure that exact origin is in the backend `CORS_ALLOW_ORIGINS` **and**
 ## 5. Snapshots — Cloudflare Worker (primary) + GitHub Actions (backup)
 
 **Primary:** `infra/snapshot-cron` is a cron-only Cloudflare Worker that calls
-`POST /internal/snapshot` at 23:45 IST (retry 01:00 IST) and prunes on Sundays.
-It fires on the minute. Deploy and secret steps are in its `README.md`. It needs
-the Worker secret `CRON_SECRET` (matching the Space); `BACKEND_URL` is in
-`wrangler.jsonc`.
+`POST /internal/snapshot` at 23:45 IST (retry 01:00 IST); the 01:00 retry also
+prunes raw payloads older than 90 days, budget permitting (#96). It fires on the
+minute. Deploy and secret steps are in its `README.md`. It needs the Worker
+secret `CRON_SECRET` (matching the Space); `BACKEND_URL` is in `wrangler.jsonc`.
 
 **Backup:** `.github/workflows/snapshot.yml` runs the same crons. Needs repo
 **secret** `CRON_SECRET` (matching the Space) and repo **variable**
