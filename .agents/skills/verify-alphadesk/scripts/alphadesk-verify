@@ -1,0 +1,574 @@
+#!/usr/bin/env python3
+"""Launch, check, drive and clean up a disposable AlphaDesk stack.
+
+    alphadesk-verify launch [--run-id ID]
+    alphadesk-verify doctor
+    alphadesk-verify drive <feature|all>
+    alphadesk-verify evidence
+    alphadesk-verify cleanup
+
+Features: portfolio-summary, daily-snapshot, manual-fds, holding-exclusions,
+public-surfaces. State lives in $ALPHADESK_VERIFY_DIR (default
+/tmp/alphadesk-verify) under one folder per run; commands act on the latest
+run unless $ALPHADESK_VERIFY_RUN names another.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[3]
+BACKEND = REPO / "backend"
+FRONTEND = REPO / "frontend"
+BASE = Path(os.environ.get("ALPHADESK_VERIFY_DIR", "/tmp/alphadesk-verify"))
+DB_NAME = "alphadesk_verify"
+USER = "local"
+STUB_FD_ID = "DEMO-FD-0001"
+
+
+def die(message: str) -> None:
+    print(f"error: {message}", file=sys.stderr)
+    sys.exit(2)
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def run_dir(run_id: str | None = None) -> Path:
+    run_id = run_id or os.environ.get("ALPHADESK_VERIFY_RUN")
+    if run_id is None:
+        pointer = BASE / "latest"
+        if not pointer.exists():
+            die("no run found; start one with `alphadesk-verify launch`")
+        run_id = pointer.read_text().strip()
+    return BASE / run_id
+
+
+def load_state(run_id: str | None = None) -> dict:
+    path = run_dir(run_id) / "state.json"
+    if not path.exists():
+        die(f"no state at {path}; run `alphadesk-verify launch`")
+    return json.loads(path.read_text())
+
+
+def save_state(state: dict) -> None:
+    path = run_dir(state["run_id"]) / "state.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2))
+
+
+def http(method: str, url: str, body=None, headers=None, timeout: float = 60.0):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["content-type"] = "application/json"
+    request = urllib.request.Request(url, data=data, method=method, headers=hdrs)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as err:
+        status, raw = err.code, err.read()
+    text = raw.decode("utf-8", "replace")
+    try:
+        return status, json.loads(text) if text else None
+    except json.JSONDecodeError:
+        return status, text
+
+
+def wait_for(label: str, probe, timeout: float) -> None:
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            if probe():
+                return
+        except Exception as err:
+            last = err
+        time.sleep(1)
+    raise RuntimeError(f"timed out waiting for {label}: {last}")
+
+
+def find_python() -> str:
+    candidates = [os.environ.get("ALPHADESK_VERIFY_PYTHON"), str(REPO / ".venv/bin/python")]
+    common = subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--git-common-dir"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if common:
+        candidates.append(str((REPO / common).resolve().parent / ".venv/bin/python"))
+    candidates.append(sys.executable)
+    for candidate in candidates:
+        if not candidate or not Path(candidate).exists():
+            continue
+        probe = subprocess.run(
+            [candidate, "-c", "import uvicorn, alembic, fastapi, asyncpg"],
+            capture_output=True,
+        )
+        if probe.returncode == 0:
+            return candidate
+    die(
+        "no Python with the backend deps; create the venv from README "
+        "(pip install -r requirements.txt -r requirements-dev.txt) or set "
+        "ALPHADESK_VERIFY_PYTHON"
+    )
+
+
+def psql(state: dict, sql: str) -> str:
+    out = subprocess.run(
+        ["docker", "exec", state["container"], "psql", "-U", "postgres",
+         "-d", DB_NAME, "-tA", "-c", sql],
+        capture_output=True, text=True,
+    )
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.strip())
+    return out.stdout.strip()
+
+
+def git_sha() -> str:
+    return subprocess.run(
+        ["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+        capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def spawn(state: dict, key: str, cmd: list[str], cwd: Path, env: dict, log: Path) -> None:
+    with open(log, "ab") as sink:
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdout=sink, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    state[key] = {"pid": proc.pid, "log": str(log)}
+    save_state(state)
+
+
+def cmd_launch(args: argparse.Namespace) -> int:
+    if subprocess.run(["docker", "info"], capture_output=True).returncode != 0:
+        die("docker is not reachable; the stack needs a throwaway Postgres")
+    if not (FRONTEND / "node_modules").exists():
+        die(f"run `npm ci` in {FRONTEND} first")
+    python = find_python()
+    run_id = args.run_id or datetime.now().strftime("%Y%m%d-%H%M%S")
+    folder = run_dir(run_id)
+    if folder.exists():
+        die(f"run {run_id} already exists; pick another --run-id")
+    (folder / "evidence").mkdir(parents=True)
+    BASE.joinpath("latest").write_text(run_id)
+    state = {
+        "run_id": run_id,
+        "sha": git_sha(),
+        "backend_port": free_port(),
+        "frontend_port": free_port(),
+        "pg_port": free_port(),
+        "container": f"alphadesk-verify-pg-{run_id}",
+        "cron_secret": secrets.token_urlsafe(16),
+        "python": python,
+        "cleaned": False,
+    }
+    save_state(state)
+    backend_url = f"http://127.0.0.1:{state['backend_port']}"
+    try:
+        subprocess.run(
+            ["docker", "run", "-d", "--rm", "--name", state["container"],
+             "-e", "POSTGRES_PASSWORD=verify", "-e", f"POSTGRES_DB={DB_NAME}",
+             "-p", f"127.0.0.1:{state['pg_port']}:5432", "postgres:16"],
+            check=True, capture_output=True,
+        )
+        def pg_ready() -> bool:
+            logs = subprocess.run(
+                ["docker", "logs", state["container"]], capture_output=True, text=True
+            )
+            text = logs.stdout + logs.stderr
+            return text.count("ready to accept connections") >= 2
+        wait_for("postgres", pg_ready, 60)
+        db_url = f"postgresql+asyncpg://postgres:verify@127.0.0.1:{state['pg_port']}/{DB_NAME}"
+        env = {
+            **os.environ,
+            "DATABASE_URL": db_url,
+            "ALPHADESK_TESTING": "1",
+            "ALPHADESK_SINGLE_TENANT": "1",
+            "ALPHADESK_PORTFOLIO_SOURCE": "stub",
+            "CRON_SECRET": state["cron_secret"],
+        }
+        subprocess.run(
+            [python, "-m", "alembic", "upgrade", "head"],
+            cwd=BACKEND, env=env, check=True, capture_output=True,
+        )
+        psql(state, f"insert into users (id, created_at) values ('{USER}', now()) on conflict do nothing")
+        spawn(state, "backend",
+              [python, "-m", "uvicorn", "api.main:app", "--host", "127.0.0.1",
+               "--port", str(state["backend_port"])],
+              BACKEND, env, folder / "backend.log")
+        wait_for("backend",
+                 lambda: http("GET", f"{backend_url}/portfolio/summary")[0] == 200, 60)
+        fe_env = {
+            **os.environ,
+            "NEXT_PUBLIC_AUTH_ENABLED": "false",
+            "NEXT_PUBLIC_API_URL": backend_url,
+        }
+        spawn(state, "frontend",
+              ["npx", "next", "dev", "-p", str(state["frontend_port"]), "-H", "127.0.0.1"],
+              FRONTEND, fe_env, folder / "frontend.log")
+        wait_for("frontend",
+                 lambda: http("GET", f"http://127.0.0.1:{state['frontend_port']}/demo",
+                              timeout=120)[0] == 200, 180)
+    except Exception as err:
+        print(f"launch failed: {err}", file=sys.stderr)
+        cmd_cleanup(argparse.Namespace())
+        return 1
+    print(json.dumps({k: state[k] for k in ("run_id", "sha", "backend_port", "frontend_port", "pg_port", "container")}, indent=2))
+    print(f"backend  {backend_url}\nfrontend http://127.0.0.1:{state['frontend_port']}")
+    return 0
+
+
+def port_owner_ok(port: int, pid: int) -> bool:
+    out = subprocess.run(["ss", "-ltnpH", f"sport = :{port}"], capture_output=True, text=True).stdout
+    if not out.strip():
+        return False
+    group = {int(p) for p in _group_pids(pid)}
+    return any(f"pid={p}," in out for p in group)
+
+
+def _group_pids(pgid: int) -> list[str]:
+    out = subprocess.run(["ps", "-eo", "pid=,pgid="], capture_output=True, text=True).stdout
+    return [line.split()[0] for line in out.splitlines() if line.split()[1:] == [str(pgid)]]
+
+
+def cmd_doctor(_: argparse.Namespace) -> int:
+    state = load_state()
+    problems: list[str] = []
+    backend = f"http://127.0.0.1:{state['backend_port']}"
+    frontend = f"http://127.0.0.1:{state['frontend_port']}"
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print(f"{'ok  ' if ok else 'FAIL'} {label}{(' — ' + detail) if detail else ''}")
+        if not ok:
+            problems.append(label)
+
+    check("run not cleaned up", not state.get("cleaned"))
+    for key, port in (("backend", state["backend_port"]), ("frontend", state["frontend_port"])):
+        pid = state.get(key, {}).get("pid")
+        check(f"{key} port {port} owned by this run", bool(pid) and port_owner_ok(port, pid))
+    status, body = http("GET", f"{backend}/")
+    check("backend answers", status == 200 and isinstance(body, dict) and body.get("service") == "AlphaDesk")
+    status, body = http("GET", f"{backend}/portfolio/summary")
+    check("portfolio source is the stub", status == 200 and body.get("source") == "stub",
+          str(body.get("source") if isinstance(body, dict) else body))
+    try:
+        revision = psql(state, "select version_num from alembic_version")
+        check("database migrated", bool(revision), revision)
+    except Exception as err:
+        check("database migrated", False, str(err))
+    status, _ = http("GET", f"{frontend}/demo", timeout=120)
+    check("frontend serves /demo", status == 200)
+    check("checkout unchanged since launch", git_sha() == state["sha"],
+          f"launched at {state['sha']}, now {git_sha()}")
+    return 1 if problems else 0
+
+
+class Evidence:
+    def __init__(self, state: dict, feature: str) -> None:
+        self.state = state
+        self.feature = feature
+        self.dir = run_dir(state["run_id"]) / "evidence" / feature
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.backend = f"http://127.0.0.1:{state['backend_port']}"
+        self.frontend = f"http://127.0.0.1:{state['frontend_port']}"
+        self.checks: list[dict] = []
+        self.n = 0
+
+    def call(self, name: str, method: str, path: str, body=None, headers=None):
+        started = datetime.now(timezone.utc).isoformat()
+        status, payload = http(method, self.backend + path, body, headers)
+        self.n += 1
+        record = {"at": started, "request": {"method": method, "path": path, "body": body},
+                  "status": status, "response": payload}
+        (self.dir / f"{self.n:02d}-{name}.json").write_text(json.dumps(record, indent=2))
+        return status, payload
+
+    def note(self, name: str, value) -> None:
+        self.n += 1
+        (self.dir / f"{self.n:02d}-{name}.json").write_text(json.dumps(value, indent=2, default=str))
+
+    def check(self, label: str, ok: bool, detail: str = "") -> bool:
+        self.checks.append({"label": label, "ok": bool(ok), "detail": detail})
+        print(f"{'ok  ' if ok else 'FAIL'} [{self.feature}] {label}{(' — ' + detail) if detail else ''}")
+        return bool(ok)
+
+    def finish(self) -> bool:
+        passed = all(c["ok"] for c in self.checks)
+        (self.dir / "result.json").write_text(json.dumps(
+            {"feature": self.feature, "sha": self.state["sha"], "passed": passed, "checks": self.checks},
+            indent=2))
+        return passed
+
+
+def dec(value) -> Decimal:
+    return Decimal(str(value))
+
+
+def indian_grouping(amount: Decimal) -> str:
+    digits = str(int(amount))
+    if len(digits) <= 3:
+        return digits
+    head, tail = digits[:-3], digits[-3:]
+    groups = []
+    while len(head) > 2:
+        groups.insert(0, head[-2:])
+        head = head[:-2]
+    if head:
+        groups.insert(0, head)
+    return ",".join(groups + [tail])
+
+
+def drive_portfolio_summary(ev: Evidence) -> None:
+    status, summary = ev.call("summary", "GET", "/portfolio/summary")
+    ev.check("summary is 200 from the stub source", status == 200 and summary.get("source") == "stub")
+    ev.check("link health reads linked", summary.get("link_health") == "linked", str(summary.get("link_health")))
+    net_worth = dec(summary["net_worth"])
+    ev.check("net worth is the stub's 1007655", net_worth == Decimal("1007655"), str(net_worth))
+    status, stocks = ev.call("holdings-ind-stock", "GET", "/portfolio/holdings?asset_type=IND_STOCK")
+    ids = [h["external_id"] for h in stocks.get("holdings", [])] if status == 200 else []
+    ev.check("Indian stock holdings list the stub rows", "DEMO-INDSTK-0001" in ids, str(ids))
+    status, _ = ev.call("holdings-bad-type", "GET", "/portfolio/holdings?asset_type=STOCK")
+    ev.check("an unknown asset type is a 400, not an empty list", status == 400)
+    page = ui(ev, "demo")
+    expected = "₹" + indian_grouping(net_worth)
+    ev.check("the /demo page shows the same net worth", expected in page.get("text", ""), expected)
+    ev.check("the /demo page carries the sample-data banner", "Sample data" in page.get("text", ""))
+
+
+def capture(ev: Evidence, name: str, path: str):
+    for _ in range(15):
+        status, body = ev.call(name, "POST", path)
+        if not (isinstance(body, dict) and body.get("status") == "in_flight"):
+            break
+        time.sleep(1)
+    return status, body
+
+
+def drive_daily_snapshot(ev: Evidence) -> None:
+    status, replaced = capture(ev, "recapture", "/portfolio/capture?replace=1")
+    ev.check("a person-triggered capture stores today", status == 200 and replaced.get("status") in {"captured", "recaptured"},
+             str(replaced.get("status")))
+    ev.check("it stored every stub holding", (replaced or {}).get("holdings", 0) >= 1, str((replaced or {}).get("holdings")))
+    status, history = ev.call("history", "GET", "/portfolio/history")
+    points = (history or {}).get("points", [])
+    ev.check("history has a point for today", status == 200 and len(points) >= 1)
+    ev.check("history reports when it was last captured", bool((history or {}).get("last_captured_at")))
+    status, again = capture(ev, "capture-again", "/portfolio/capture")
+    ev.check("a second ordinary capture keeps the first reading", status == 200 and again.get("status") == "already_captured",
+             str((again or {}).get("status")))
+    status, _ = ev.call("cron-no-secret", "POST", "/internal/snapshot")
+    ev.check("the nightly route refuses a call with no secret", status == 401)
+    status, nightly = ev.call("cron-with-secret", "POST", "/internal/snapshot",
+                              headers={"x-cron-secret": ev.state["cron_secret"]})
+    ev.check("the nightly route runs with the secret and does not overwrite",
+             status == 200 and nightly.get("errors") == 0 and nightly.get("users_captured") == 0,
+             json.dumps(nightly)[:200])
+    rows = psql(ev.state, f"select count(*) from snapshot_days where user_id = '{USER}'")
+    ev.note("db-snapshot-days", {"query": "count of snapshot_days for local", "rows": rows})
+    ev.check("the database holds exactly one reading per day for the user", int(rows) >= 1 and
+             psql(ev.state, f"select count(*) - count(distinct captured_on) from snapshot_days where user_id = '{USER}'") == "0")
+
+
+def _today() -> date:
+    return datetime.now(timezone.utc).date()
+
+
+def drive_manual_fds(ev: Evidence) -> None:
+    status, before = ev.call("summary-before", "GET", "/portfolio/summary?fresh=1")
+    baseline = dec(before["net_worth"])
+    terms = {"label": "Verify FD", "principal": "100000", "rate_pct": "7",
+             "start_date": (_today() - timedelta(days=180)).isoformat(),
+             "maturity_date": (_today() + timedelta(days=365)).isoformat()}
+    status, fd = ev.call("create", "POST", "/portfolio/fds", terms)
+    ok = status == 201
+    ev.check("a deposit is created", ok, str(status))
+    if not ok:
+        return
+    fd_id = fd["id"]
+    try:
+        ev.check("its value is computed from the terms: above principal, below maturity value",
+                 dec(terms["principal"]) < dec(fd["current_value"]) < dec(fd["maturity_value"]) and not fd["matured"],
+                 f"{fd['current_value']} of {fd['maturity_value']}")
+        status, listing = ev.call("list", "GET", "/portfolio/fds")
+        ev.check("it is listed", fd_id in [row["id"] for row in listing.get("fds", [])])
+        status, held = ev.call("holdings-fd", "GET", "/portfolio/holdings?asset_type=FD")
+        sources = {(h["source"], h["external_id"]) for h in held.get("holdings", [])}
+        ev.check("it joins the FD holdings next to the vendor's row",
+                 ("manual", fd_id) in sources and ("stub", STUB_FD_ID) in sources)
+        status, after = ev.call("summary-after", "GET", "/portfolio/summary?fresh=1")
+        ev.check("the summary reports it in the additive manual block",
+                 (after.get("manual") or {}).get("fd_count") == 1, json.dumps(after.get("manual")))
+        ev.check("vendor net worth is untouched", dec(after["net_worth"]) == baseline)
+        status, bad = ev.call("create-bad-dates", "POST", "/portfolio/fds",
+                              {**terms, "start_date": terms["maturity_date"]})
+        ev.check("a deposit that starts on its maturity date is a 422", status == 422)
+    finally:
+        status, _ = ev.call("delete", "DELETE", f"/portfolio/fds/{fd_id}")
+        ev.check("it is deleted", status == 204)
+    status, listing = ev.call("list-after-delete", "GET", "/portfolio/fds")
+    ev.check("it is gone from the list", fd_id not in [row["id"] for row in listing.get("fds", [])])
+    status, back = ev.call("summary-restored", "GET", "/portfolio/summary?fresh=1")
+    ev.check("the manual block returns to zero deposits", (back.get("manual") or {}).get("fd_count") == 0)
+
+
+def _last_net_worth(ev: Evidence, name: str) -> Decimal:
+    status, history = ev.call(name, "GET", "/portfolio/history")
+    return dec(history["points"][-1]["net_worth"])
+
+
+def drive_holding_exclusions(ev: Evidence) -> None:
+    capture(ev, "capture", "/portfolio/capture?replace=1")
+    _, existing = ev.call("list-initial", "GET", "/portfolio/exclusions")
+    for row in existing.get("exclusions", []):
+        ev.call("clear-leftover", "DELETE", f"/portfolio/exclusions/{row['id']}")
+    _, held = ev.call("holdings-fd", "GET", "/portfolio/holdings?asset_type=FD")
+    stub_fd = next(h for h in held["holdings"] if h["external_id"] == STUB_FD_ID)
+    value = dec(stub_fd["current_value"])
+    before = _last_net_worth(ev, "history-before")
+    body = {"source": "stub", "external_id": STUB_FD_ID, "asset_type": "FD", "name": stub_fd["name"]}
+    status, created = ev.call("exclude", "POST", "/portfolio/exclusions", body)
+    ev.check("a holding is excluded", status == 201, str(status))
+    try:
+        after = _last_net_worth(ev, "history-after")
+        ev.check("the trend drops by exactly that holding's captured value", before - after == value,
+                 f"{before} -> {after}, holding {value}")
+        status, _ = ev.call("exclude-again", "POST", "/portfolio/exclusions", body)
+        ev.check("excluding it twice is idempotent (200, not a duplicate)", status == 200)
+        status, _ = ev.call("exclude-manual", "POST", "/portfolio/exclusions", {**body, "source": "manual"})
+        ev.check("a manual deposit cannot be excluded (422)", status == 422)
+    finally:
+        status, _ = ev.call("restore", "DELETE", f"/portfolio/exclusions/{created['id']}")
+        ev.check("restoring it returns 204", status == 204)
+    ev.check("restoring re-prices the trend to where it began", _last_net_worth(ev, "history-restored") == before)
+
+
+def drive_public_surfaces(ev: Evidence) -> None:
+    for path in ("/", "/demo", "/privacy", "/terms", "/lab"):
+        status, _ = http("GET", ev.frontend + path, timeout=120)
+        ev.check(f"{path} answers 200", status == 200, str(status))
+    for name, needle in (("landing", "Verified, then narrated"), ("lab", "Lab · simulation"),
+                         ("portfolio-locked", "Portfolio is locked on this deployment")):
+        page = ui(ev, name)
+        ev.check(f"the {name} page shows '{needle}'", needle in page.get("text", ""))
+    status, body = ev.call("analyze-unlinked", "POST", "/analyze", {"query": "momentum stocks in IT"})
+    ev.check("an unlinked Lab run is refused with a 409 before any model is called", status == 409,
+             str(status))
+
+
+def ui(ev: Evidence, page: str) -> dict:
+    env = dict(os.environ)
+    command = ["node", str(HERE / "ui.mjs"), page, ev.frontend, str(ev.dir), str(FRONTEND)]
+    out = subprocess.run(command, capture_output=True, text=True, env=env)
+    fallback = Path.home() / ".cache/ms-playwright"
+    if out.returncode != 0 and "Executable doesn't exist" in out.stderr and fallback.exists():
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(fallback)
+        out = subprocess.run(command, capture_output=True, text=True, env=env)
+    if out.returncode != 0:
+        ev.check(f"browser drive of {page}", False, out.stderr.strip().splitlines()[-1] if out.stderr.strip() else "failed")
+        return {}
+    return json.loads(out.stdout)
+
+
+FEATURES = {
+    "portfolio-summary": drive_portfolio_summary,
+    "daily-snapshot": drive_daily_snapshot,
+    "manual-fds": drive_manual_fds,
+    "holding-exclusions": drive_holding_exclusions,
+    "public-surfaces": drive_public_surfaces,
+}
+
+
+def cmd_drive(args: argparse.Namespace) -> int:
+    state = load_state()
+    names = list(FEATURES) if args.feature == "all" else [args.feature]
+    if any(name not in FEATURES for name in names):
+        die(f"unknown feature; choose from {', '.join(FEATURES)} or all")
+    failed = []
+    for name in names:
+        ev = Evidence(state, name)
+        try:
+            FEATURES[name](ev)
+        except Exception as err:
+            ev.check("the drive ran to the end", False, f"{type(err).__name__}: {err}")
+        if not ev.finish():
+            failed.append(name)
+    print(f"evidence: {run_dir(state['run_id']) / 'evidence'}")
+    return 1 if failed else 0
+
+
+def cmd_evidence(_: argparse.Namespace) -> int:
+    folder = run_dir() / "evidence"
+    files = sorted(p for p in folder.rglob("*") if p.is_file())
+    for path in files:
+        print(path)
+    return 0 if files else 1
+
+
+def stop_group(pid: int) -> None:
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    for _ in range(20):
+        time.sleep(0.25)
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def cmd_cleanup(_: argparse.Namespace) -> int:
+    if not (BASE / "latest").exists() and not os.environ.get("ALPHADESK_VERIFY_RUN"):
+        return 0
+    state = load_state()
+    for key in ("frontend", "backend"):
+        if key in state:
+            stop_group(state[key]["pid"])
+    subprocess.run(["docker", "stop", state["container"]], capture_output=True)
+    state["cleaned"] = True
+    save_state(state)
+    print(f"stopped run {state['run_id']}; evidence kept at {run_dir(state['run_id']) / 'evidence'}")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    launch = sub.add_parser("launch")
+    launch.add_argument("--run-id")
+    sub.add_parser("doctor")
+    drive = sub.add_parser("drive")
+    drive.add_argument("feature")
+    sub.add_parser("evidence")
+    sub.add_parser("cleanup")
+    args = parser.parse_args()
+    return {"launch": cmd_launch, "doctor": cmd_doctor, "drive": cmd_drive,
+            "evidence": cmd_evidence, "cleanup": cmd_cleanup}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

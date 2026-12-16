@@ -1,9 +1,16 @@
 v2brief.md
-.claude/
+.claude/*
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/verify-alphadesk
 .temp/
-.agents/
+.agents/*
+!.agents/skills/
+.agents/skills/*
+!.agents/skills/verify-alphadesk/
 
 # Python
+.hypothesis/
 __pycache__/
 *.py[cod]
 *$py.class
