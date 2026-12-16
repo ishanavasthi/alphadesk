@@ -16,7 +16,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 from abc import ABC, abstractmethod
-from typing import ClassVar, Iterator
+from typing import TYPE_CHECKING, ClassVar, Iterator, Optional
 
 from portfolio.models import (
     Allocation,
@@ -27,6 +27,10 @@ from portfolio.models import (
     PortfolioSnapshot,
     Sip,
 )
+
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
 
 #: The single user every call site passes until F3 lands real accounts.
 LOCAL_USER_ID = "local"
@@ -105,6 +109,17 @@ class PortfolioConnector(ABC):
         refresh token is not evidence of health — a source may not support
         refresh at all, in which case only re-authorization restores the link.
         """
+
+    async def prepare(self, session: Optional[AsyncSession]) -> None:
+        """Per-request hook: let the connector use the request's DB session.
+
+        Called once per request (before any source call) with the session the
+        route already holds. A connector that keeps persisted state of its own
+        overrides this so a cold read joins that session rather than checking
+        out a second connection (issue #93). Sources with nothing to hydrate
+        inherit this no-op.
+        """
+        return None
 
 
 __all__ = ["LOCAL_USER_ID", "PortfolioConnector", "fresh_reads", "fresh_reads_requested"]

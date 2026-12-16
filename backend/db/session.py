@@ -133,6 +133,18 @@ _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 
 
+#: Seconds a pooled connection may live before it is discarded at checkout.
+#:
+#: Neon (docs/auth_db_providers.md -> "Connection settings") suspends a
+#: serverless compute after 5 minutes idle, which closes its connections; a
+#: pool that outlives that window keeps handing out sockets to a suspended
+#: compute and keeps the compute from ever suspending (free CU-hours are
+#: finite). Recycling below the window means a connection is never older than
+#: the idle period that could have killed it. 240 s leaves a minute of margin
+#: against the 300 s free-tier window rather than racing its boundary.
+POOL_RECYCLE_SECONDS = 240
+
+
 def get_engine() -> AsyncEngine:
     """Process-wide async engine, created on first use."""
     global _engine
@@ -140,7 +152,17 @@ def get_engine() -> AsyncEngine:
         _engine = create_async_engine(
             get_database_url(),
             echo=False,
-            pool_pre_ping=True,  # serverless Postgres drops idle connections
+            pool_recycle=POOL_RECYCLE_SECONDS,
+            # Recycle handles the *predictable* death (scale-to-zero), so why
+            # keep pre-ping? Because it also handles the unpredictable ones:
+            # a compute restart or plan change, a dropped network path, or a
+            # pooler closing an idle server connection all leave a dead socket
+            # younger than the recycle window. Without pre-ping the first query
+            # on it is a 500; with it, SQLAlchemy reconnects transparently.
+            # It costs one round trip per checkout, ~1-2 ms co-located with
+            # Neon, which is cheaper than a failed request. SQLAlchemy skips
+            # the ping on a brand-new connection, so the cold path pays it once.
+            pool_pre_ping=True,
         )
     return _engine
 

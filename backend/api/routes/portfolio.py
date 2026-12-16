@@ -310,11 +310,19 @@ def get_connector(user_id: str) -> PortfolioConnector:
     return connector
 
 
-def connector_for_request(
+async def connector_for_request(
     user_id: str = Depends(portfolio_identity),
+    session: Optional[AsyncSession] = Depends(optional_session),
 ) -> PortfolioConnector:
-    """FastAPI wiring for :func:`get_connector`. One per request, per user."""
-    return get_connector(user_id)
+    """FastAPI wiring for :func:`get_connector`. One per request, per user.
+
+    Also lets the connector hydrate any cached credential state on the
+    request's own session (`prepare`), so a cold `AuthStore` does not check out
+    a second connection just to read its row (issue #93).
+    """
+    connector = get_connector(user_id)
+    await connector.prepare(session)
+    return connector
 
 
 def connector_factory() -> Callable[[str], PortfolioConnector]:

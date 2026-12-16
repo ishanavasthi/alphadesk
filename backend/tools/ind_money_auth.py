@@ -68,6 +68,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.cookiejar
 import json
 import contextvars
 import logging
@@ -141,6 +142,66 @@ STATE_TTL_SECONDS = 600
 
 #: Seconds of remaining life below which an access token is treated as expired.
 _EXPIRY_SKEW_SECONDS = 60
+
+#: One HTTP client for every IND Money call in this process (issue #93).
+#:
+#: Each OAuth step used to build its own ``httpx.AsyncClient``, so discovery,
+#: client registration, the token exchange and revocation each paid a fresh
+#: TCP + TLS handshake against the same authorization server. One client keeps
+#: the connection pool (and its TLS session) warm across the whole login dance
+#: and across requests.
+#:
+#: The client is shared by **every user's** OAuth calls, so it must carry no
+#: per-caller state: its cookie jar never stores anything (`_NoCookieJar`), or a
+#: cookie the authorization server set during one user's token exchange would be
+#: sent on the next user's.
+_http: Optional[httpx.AsyncClient] = None
+
+
+class _NoCookieJar(http.cookiejar.CookieJar):
+    """A cookie jar that drops every cookie it is given.
+
+    httpx has no switch to turn cookies off; it stores each response's
+    ``Set-Cookie`` through ``extract_cookies`` and sends what the jar holds.
+    Refusing at the jar (every way a cookie can get in) keeps it empty.
+    """
+
+    def set_cookie(self, cookie: http.cookiejar.Cookie) -> None:
+        return None
+
+    def set_cookie_if_ok(self, cookie: http.cookiejar.Cookie, request: Any) -> None:
+        return None
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+
+def _http_client() -> httpx.AsyncClient:
+    """The shared IND Money HTTP client, created on first use."""
+    global _http
+    if _http is None:
+        _http = httpx.AsyncClient(timeout=20, cookies=_NoCookieJar())
+    return _http
+
+
+async def aclose_http_client() -> None:
+    """Close the shared HTTP client (app shutdown). Safe to call when unused."""
+    global _http
+    client, _http = _http, None
+    if client is not None:
+        await client.aclose()
+
+
+def reset_http_client() -> None:
+    """Drop the shared client without closing it. For tests only.
+
+    Each test runs in its own event loop, and a client's pooled connections
+    belong to the loop that opened them; reusing one across tests would hand
+    the next test a socket from a loop that is already closed. Production runs
+    on one loop and never calls this.
+    """
+    global _http
+    _http = None
 
 
 def _scope() -> str:
@@ -239,7 +300,9 @@ def _session() -> _Session:
     return _Session()
 
 
-async def ensure_user_row(session: AsyncSession, user_id: str) -> None:
+async def ensure_user_row(
+    session: AsyncSession, user_id: str, *, commit: bool = True
+) -> None:
     """`users` row for ``user_id``, if it is not there already.
 
     ``broker_links.user_id`` and ``oauth_pending.user_id`` are both FKs onto it,
@@ -247,13 +310,18 @@ async def ensure_user_row(session: AsyncSession, user_id: str) -> None:
     worst possible moment — mid-OAuth-callback, with a one-use code already
     spent. `api.deps.current_user` inserts the row for a Clerk user; this covers
     ``"local"`` and any path that did not go through a verified token.
+
+    ``commit=False`` is for a caller that already owns a transaction and will
+    commit it once, after its own writes (issue #93: the pending-state row and
+    this upsert are one unit of work, not two).
     """
     await session.execute(
         pg_insert(User.__table__)
         .values(id=user_id, created_at=utcnow())
         .on_conflict_do_nothing(index_elements=["id"])
     )
-    await session.commit()
+    if commit:
+        await session.commit()
 
 
 #: OAuth 2.0 error codes that mean "the *client* is the problem", not the grant
@@ -416,17 +484,25 @@ class AuthStore:
         return single_tenant_mode() and self.user_id == LOCAL_USER_ID
 
     # ------------------------------------------------------------- hydration
-    async def ensure_loaded(self) -> None:
-        if not self._loaded:
-            await self._load()
+    async def ensure_loaded(self, session: Optional[AsyncSession] = None) -> None:
+        """Hydrate from the link row once, unless already hydrated.
 
-    async def _load(self) -> None:
+        ``session`` is an optional caller-owned `AsyncSession` (a request's
+        dependency session). Passing it lets the one SELECT this may need run on
+        the connection the caller already holds instead of checking out another
+        (issue #93). The store caches the result either way, so only the first
+        call after a cold start touches the database at all.
+        """
+        if not self._loaded:
+            await self._load(session)
+
+    async def _load(self, session: Optional[AsyncSession] = None) -> None:
         """Fill this store from the DB row, then (dev only) the ambient sources."""
         local_dev = self._is_local_dev()
         self._undecryptable = False
         self._static = (os.environ.get("IND_MONEY_MCP_TOKEN") or None) if local_dev else None
 
-        row = await self._read_row()
+        row = await self._read_row(session)
         if row is not None:
             self._hydrate_from_row(row)
         elif local_dev:
@@ -446,11 +522,15 @@ class AuthStore:
 
         self._loaded = True
 
-    async def _read_row(self) -> Optional[BrokerLink]:
-        async with _session() as session:
-            if session is None:
-                return None
+    async def _read_row(
+        self, session: Optional[AsyncSession] = None
+    ) -> Optional[BrokerLink]:
+        if session is not None:
             return await self._select_row(session)
+        async with _session() as owned:
+            if owned is None:
+                return None
+            return await self._select_row(owned)
 
     async def _select_row(self, session: AsyncSession) -> Optional[BrokerLink]:
         result = await session.execute(
@@ -900,10 +980,9 @@ class AuthStore:
         if self._scope:
             data["scope"] = self._scope
         try:
-            async with httpx.AsyncClient(timeout=20) as client:
-                resp = await client.post(
-                    self._token_url, data=data, headers={"Accept": "application/json"}
-                )
+            resp = await _http_client().post(
+                self._token_url, data=data, headers={"Accept": "application/json"}
+            )
         except Exception as exc:  # noqa: BLE001
             raise MCPAuthError(f"IND Money token refresh request failed: {exc}")
 
@@ -1009,9 +1088,15 @@ _METADATA: Optional[dict] = None
 
 
 def reset_discovery() -> None:
-    """Forget the cached authorization-server metadata. For tests."""
+    """Forget the cached authorization-server metadata and HTTP client.
+
+    Both are process-wide state cached for the same server, and tests run one
+    event loop each, so they are dropped together: a client kept past its loop
+    would fail on its next pooled connection. For tests.
+    """
     global _METADATA
     _METADATA = None
+    reset_http_client()
 
 
 async def discover() -> dict:
@@ -1025,8 +1110,7 @@ async def discover() -> dict:
         return _METADATA
     url = _issuer_base() + "/.well-known/oauth-authorization-server"
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(url)
+        resp = await _http_client().get(url)
     except Exception as exc:  # noqa: BLE001
         raise MCPAuthError(f"OAuth discovery request failed at {url}: {exc}")
     if resp.status_code != 200:
@@ -1055,8 +1139,7 @@ async def _register_client(md: dict, redirect_uri: str) -> Tuple[Optional[str], 
         "scope": _scope(),
     }
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(endpoint, json=body)
+        resp = await _http_client().post(endpoint, json=body)
     except Exception as exc:  # noqa: BLE001
         raise MCPAuthError(f"Client registration request failed: {exc}")
     if resp.status_code not in (200, 201):
@@ -1088,10 +1171,9 @@ async def revoke_token(
     if client_secret:
         data["client_secret"] = client_secret
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(
-                endpoint, data=data, headers={"Accept": "application/json"}
-            )
+        resp = await _http_client().post(
+            endpoint, data=data, headers={"Accept": "application/json"}
+        )
     except Exception as exc:  # noqa: BLE001
         raise MCPAuthError(f"Token revocation request failed: {exc}")
     # RFC 7009: 200 for success *and* for an already-invalid token.
@@ -1115,20 +1197,29 @@ def _pending_in_memory() -> bool:
 
 
 async def begin_login(
-    user_id: str, redirect_uri: str, source: str = SOURCE
+    user_id: str,
+    redirect_uri: str,
+    source: str = SOURCE,
+    session: Optional[AsyncSession] = None,
 ) -> str:
     """Start an OAuth login **for ``user_id``**; returns the authorization URL.
 
     Writes the ``state -> user_id`` binding before handing the URL out, so the
     callback can establish the owner from the state alone. Nothing about the
     browser that eventually lands on ``/auth/callback`` is trusted.
+
+    ``session`` is an optional caller-owned `AsyncSession` (the request's
+    dependency session). Passing it makes the store hydration and the
+    ``oauth_pending`` write share that one connection and transaction instead of
+    checking out two more (issue #93). Callers without a session get the
+    previous behaviour: each piece opens and commits its own.
     """
     if not user_id:
         raise MCPAuthError("begin_login requires a user_id")
     md = await discover()
 
     store = AuthStore.for_user(user_id, source)
-    await store.ensure_loaded()
+    await store.ensure_loaded(session)
 
     # Reuse the client this user already registered, unless it was bound to a
     # different redirect URI (a deploy that moved the callback), in which case
@@ -1155,6 +1246,7 @@ async def begin_login(
         client_id=client_id,
         client_secret=client_secret,
         token_url=token_url,
+        session=session,
     )
 
     params = {
@@ -1180,6 +1272,7 @@ async def _store_pending(
     client_id: Optional[str],
     client_secret: Optional[str],
     token_url: str,
+    session: Optional[AsyncSession] = None,
 ) -> None:
     if _pending_in_memory():
         _PENDING_DEV[state] = {
@@ -1194,37 +1287,82 @@ async def _store_pending(
         }
         return
 
-    async with _session() as session:
-        if session is None:
+    if session is not None:
+        await _write_pending(
+            session,
+            state=state,
+            user_id=user_id,
+            source=source,
+            verifier=verifier,
+            redirect_uri=redirect_uri,
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=token_url,
+        )
+        return
+
+    async with _session() as owned:
+        if owned is None:
             raise MCPAuthError(
                 "Linking a broker account needs a database (DATABASE_URL is unset "
                 "on this deployment), because the OAuth state must be bound to "
                 "your user id server-side."
             )
-        await ensure_user_row(session, user_id)
-        try:
-            client_secret_enc = encrypt_optional(client_secret)
-        except TokenEncryptionError as exc:
-            # Same reasoning as `_persist`: refusing in words beats a 500, and
-            # beats storing a client secret we could never read back.
-            raise MCPAuthError(
-                "This server cannot store broker credentials: "
-                "TOKEN_ENCRYPTION_KEY is not set or is not a valid Fernet key."
-            ) from exc
-        session.add(
-            OAuthPending(
-                state=state,
-                user_id=user_id,
-                source=source,
-                verifier=verifier,
-                redirect_uri=redirect_uri,
-                client_id=client_id,
-                client_secret_enc=client_secret_enc,
-                token_url=token_url,
-                created_at=utcnow(),
-            )
+        await _write_pending(
+            owned,
+            state=state,
+            user_id=user_id,
+            source=source,
+            verifier=verifier,
+            redirect_uri=redirect_uri,
+            client_id=client_id,
+            client_secret=client_secret,
+            token_url=token_url,
         )
-        await session.commit()
+
+
+async def _write_pending(
+    session: AsyncSession,
+    *,
+    state: str,
+    user_id: str,
+    source: str,
+    verifier: str,
+    redirect_uri: str,
+    client_id: Optional[str],
+    client_secret: Optional[str],
+    token_url: str,
+) -> None:
+    """Insert one ``oauth_pending`` row, committing the caller's transaction.
+
+    The FK upsert and the row are one transaction on purpose: two statements and
+    one commit, not two of each (issue #93). The secret is encrypted *before*
+    anything is written, so a missing key leaves the database untouched.
+    """
+    try:
+        client_secret_enc = encrypt_optional(client_secret)
+    except TokenEncryptionError as exc:
+        # Same reasoning as `_persist`: refusing in words beats a 500, and
+        # beats storing a client secret we could never read back.
+        raise MCPAuthError(
+            "This server cannot store broker credentials: "
+            "TOKEN_ENCRYPTION_KEY is not set or is not a valid Fernet key."
+        ) from exc
+    await ensure_user_row(session, user_id, commit=False)
+    session.add(
+        OAuthPending(
+            state=state,
+            user_id=user_id,
+            source=source,
+            verifier=verifier,
+            redirect_uri=redirect_uri,
+            client_id=client_id,
+            client_secret_enc=client_secret_enc,
+            token_url=token_url,
+            created_at=utcnow(),
+        )
+    )
+    await session.commit()
 
 
 async def _consume_pending(state: str) -> dict:
@@ -1309,10 +1447,9 @@ async def complete_login(code: str, state: str) -> str:
     if pend.get("client_secret"):
         data["client_secret"] = pend["client_secret"]
     try:
-        async with httpx.AsyncClient(timeout=20) as client:
-            resp = await client.post(
-                pend["token_url"], data=data, headers={"Accept": "application/json"}
-            )
+        resp = await _http_client().post(
+            pend["token_url"], data=data, headers={"Accept": "application/json"}
+        )
     except Exception as exc:  # noqa: BLE001
         raise MCPAuthError(f"Token exchange request failed: {exc}")
     store = AuthStore.for_user(pend["user_id"], pend["source"])
@@ -1370,6 +1507,7 @@ __all__ = [
     "MCPAuthError",
     "MCPAuthInvalid",
     "OAuthStateError",
+    "aclose_http_client",
     "ambient_user_id",
     "auth_status",
     "begin_login",
@@ -1384,6 +1522,7 @@ __all__ = [
     "purge_expired_pending",
     "reset_auth_stores",
     "reset_discovery",
+    "reset_http_client",
     "revoke_only",
     "revoke_token",
     "single_tenant_mode",
