@@ -1,7 +1,9 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { AppNav } from "@/components/shell/AppNav";
 import { Badge, Button, Card, EmptyCallout } from "@/components/ui/adp";
+import { PORTFOLIO_PAGE_LINKS, PRODUCT_NAV_LINKS } from "./pageLinks";
 
 /**
  * Full-page states for `/portfolio`, per `a4-shell.html`.
@@ -180,5 +182,85 @@ export function SourceEmptyNotice({ label, value }: { label: string; value: stri
       but the source returns no holding-level rows for it — the totals include it, the table
       can&rsquo;t.
     </EmptyCallout>
+  );
+}
+
+/**
+ * The first read, before there is anything to paint (issue #78, phase 2).
+ *
+ * The old loading branch was a bare centered `Reading your portfolio…` with no
+ * chrome around it, so a cold load looked like a blank page with one line of
+ * text. This keeps the shell's shape — wordmark, both navs, action slots,
+ * tabs — and puts a skeleton where the numbers will land. The actions are
+ * disabled because there is nothing yet for them to act on; the status line is
+ * the same sentence as before, now inside a page rather than instead of one.
+ */
+export function PortfolioLoadingState() {
+  return (
+    <div aria-busy="true">
+      <header className="mb-6 flex min-h-14 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border py-2">
+        <span className="font-semibold tracking-[-0.01em]">
+          alpha<b className="text-[var(--adp-accent)]">Desk</b>
+        </span>
+        <AppNav links={PRODUCT_NAV_LINKS} className="text-[13px]" />
+        <span className="flex-1" />
+        <Button variant="outline" size="sm" disabled>
+          ↺ Refresh
+        </Button>
+        <Button variant="outline" size="sm" disabled>
+          ◫ Capture snapshot
+        </Button>
+      </header>
+
+      <AppNav links={PORTFOLIO_PAGE_LINKS} className="mb-5 text-[13px]" />
+
+      <div className="space-y-4" aria-hidden>
+        <div className="h-6 w-64 max-w-full animate-pulse rounded bg-muted" />
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {[0, 1, 2, 3].map((key) => (
+            <div
+              key={key}
+              className="h-24 animate-pulse rounded-xl border border-border bg-muted/60"
+            />
+          ))}
+        </div>
+        <div className="grid gap-4 lg:grid-cols-[2fr_1fr]">
+          <div className="h-64 animate-pulse rounded-xl border border-border bg-muted/60" />
+          <div className="h-64 animate-pulse rounded-xl border border-border bg-muted/60" />
+        </div>
+      </div>
+
+      <p className="sr-only" role="status">
+        Reading your portfolio…
+      </p>
+    </div>
+  );
+}
+
+/**
+ * The first read could not start, and there is nothing to paint (issue #78).
+ *
+ * Either Clerk never finished loading (its script was blocked or the network
+ * dropped) or it reported a signed-in session but handed back no token. Both
+ * used to leave the loading skeleton up forever; this says so and offers Retry.
+ */
+export function PortfolioStalledState({
+  reason,
+  onRetry,
+}: {
+  reason: "identity" | "token";
+  onRetry: () => void;
+}) {
+  return (
+    <Gate glyph="⚠" title="Your portfolio is taking too long to load">
+      <p className="mb-3.5 text-[13px] text-muted-foreground">
+        {reason === "identity"
+          ? "Sign-in hasn't finished loading. Check your connection and try again; if this keeps happening, reload the page."
+          : "Your sign-in session didn't return a token. Try again; if this keeps happening, sign out and back in."}
+      </p>
+      <Button variant="outline" onClick={onRetry}>
+        Retry
+      </Button>
+    </Gate>
   );
 }

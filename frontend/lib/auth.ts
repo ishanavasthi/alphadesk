@@ -53,11 +53,89 @@ export function setSessionTokenGetter(next: SessionTokenGetter | null): void {
  */
 export async function sessionToken(): Promise<string | null> {
   if (!AUTH_ENABLED || !getter) return null;
+  const mint = getter;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await getter();
+    // A Clerk that never answers must not hold every request hostage: past the
+    // timeout the request goes out unauthenticated and the caller decides.
+    return await Promise.race([
+      mint(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), SESSION_TOKEN_TIMEOUT_MS);
+      }),
+    ]);
   } catch {
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
+}
+
+/** How long `sessionToken()` waits on Clerk's `getToken` before answering `null`. */
+export const SESSION_TOKEN_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a consumer waits for Clerk to report `isLoaded` before giving up and
+ * offering a Retry (issue #78). Clerk normally answers in well under a second;
+ * past this its script most likely failed to load (blocked, offline, CDN
+ * outage), and an endless skeleton is the worst possible answer to that.
+ */
+export const IDENTITY_TIMEOUT_MS = 12_000;
+
+/**
+ * What Clerk currently knows about the visitor, mirrored into plain modules.
+ *
+ * Issue #78: the portfolio provider used to fetch the moment it mounted, while
+ * Clerk was still hydrating and `sessionToken()` had to answer `null` — the
+ * backend's `401` then wiped the instant-paint memory. Knowing *whether the
+ * identity question has an answer yet* is what lets it wait instead of asking
+ * too early. `null` means "no Clerk in this build" (flag off, tests), which is
+ * not the same as "signed out": it is "there is no identity to wait for".
+ */
+export interface IdentitySnapshot {
+  /** Clerk has finished loading and can answer the rest of this. */
+  isLoaded: boolean;
+  isSignedIn: boolean;
+  userId: string | null;
+}
+
+let identity: IdentitySnapshot | null = null;
+const identityListeners = new Set<() => void>();
+
+/**
+ * Publish Clerk's current answer (or `null` when there is no Clerk bridge).
+ *
+ * Called from `ClerkIdentityProvider`, which is the only place `useAuth`
+ * exists. A snapshot equal to the one already held is dropped rather than
+ * replaced: subscribers compare by reference, and a new object with the same
+ * values would abort and restart the portfolio load for nothing.
+ */
+export function setIdentitySnapshot(next: IdentitySnapshot | null): void {
+  if (
+    identity === next ||
+    (identity !== null &&
+      next !== null &&
+      identity.isLoaded === next.isLoaded &&
+      identity.isSignedIn === next.isSignedIn &&
+      identity.userId === next.userId)
+  ) {
+    return;
+  }
+  identity = next;
+  for (const listener of identityListeners) listener();
+}
+
+/** The latest snapshot. Stable between changes, as `useSyncExternalStore` needs. */
+export function getIdentitySnapshot(): IdentitySnapshot | null {
+  return identity;
+}
+
+/** Subscribe to identity changes. Returns the unsubscribe function. */
+export function subscribeIdentity(listener: () => void): () => void {
+  identityListeners.add(listener);
+  return () => {
+    identityListeners.delete(listener);
+  };
 }
 
 /**
