@@ -48,6 +48,7 @@ export function StatCards({
   countIsPartial,
   holdingsHref,
   manual,
+  manualInvestments,
   excluded,
 }: {
   summary: PortfolioSummary;
@@ -70,6 +71,15 @@ export function StatCards({
    */
   manual?: { total: number; count: number } | null;
   /**
+   * What the reader's non-FD manual holdings add (issue #55).
+   *
+   * Same labelled-addition rule as `manual`: it moves the headline net worth and
+   * names itself in the subline. Kept as its own prop because the two are
+   * separate lists with separate fallbacks, and one figure that silently meant
+   * "deposits plus a house" would be unreadable.
+   */
+  manualInvestments?: { total: number; count: number } | null;
+  /**
    * Holdings the reader excluded from every figure (#65's misreported FDs).
    *
    * Like `manual`, a **labelled** adjustment: the headline figures are read
@@ -88,8 +98,13 @@ export function StatCards({
   const vendorNetWorth = num(summary.net_worth);
   const adjustedNetWorth = num(figures.net_worth);
   const added = manual && manual.count > 0 ? manual : null;
+  const addedInvestments =
+    manualInvestments && manualInvestments.count > 0 ? manualInvestments : null;
   const netWorth =
-    added && adjustedNetWorth !== null ? adjustedNetWorth + added.total : adjustedNetWorth;
+    adjustedNetWorth === null
+      ? adjustedNetWorth
+      : adjustedNetWorth + (added?.total ?? 0) + (addedInvestments?.total ?? 0);
+  const hasManual = added !== null || addedInvestments !== null;
   const excludedNote = removed ? (
     <span className="adp-num">
       excl. {inr(removed.removedValue)} in {removed.removedCount} excluded holding
@@ -105,12 +120,19 @@ export function StatCards({
         label="Net worth"
         value={inr(netWorth)}
         note={
-          added || removed ? (
+          hasManual || removed ? (
             <>
               {added ? (
                 <div className="adp-num">
                   incl. {inr(added.total)} in {added.count} manual FD
                   {added.count === 1 ? "" : "s"}
+                </div>
+              ) : null}
+              {addedInvestments ? (
+                <div className="adp-num">
+                  incl. {inr(addedInvestments.total)} in {addedInvestments.count} manual
+                  investment
+                  {addedInvestments.count === 1 ? "" : "s"}
                 </div>
               ) : null}
               {excludedNote ? <div>{excludedNote}</div> : null}

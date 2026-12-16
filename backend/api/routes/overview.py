@@ -50,12 +50,17 @@ from agents.portfolio.metrics import (
     to_history_points,
 )
 from agents.portfolio.spend import get_limiter
-from api.routes.portfolio import _fail, connector_for_request, portfolio_identity
+from api.routes.portfolio import (
+    _fail,
+    connector_for_request,
+    manual_holding_models,
+    portfolio_identity,
+)
 from graph.portfolio_graph import overview_stream
 from portfolio.connectors import PortfolioConnector, fresh_reads
 from portfolio.errors import PortfolioSourceError
 from portfolio.models import AssetType, PortfolioSnapshot
-from services import exclusions, portfolio_cache
+from services import exclusions, manual_investment, portfolio_cache
 from services.snapshots import attributed_day, history_points, optional_session
 
 _log = logging.getLogger(__name__)
@@ -94,6 +99,18 @@ def _overview_key(day) -> str:
     the reader.
     """
     return f"overview:{day.isoformat()}"
+
+
+async def forget_todays_overview(session: AsyncSession, user_id: str) -> None:
+    """Drop today's saved narrative so the next visit recomputes from new figures.
+
+    Every route that changes the holdings the metrics are computed from calls
+    this: exclusions, manual fixed deposits and manual investments. Replaying a
+    narrative about a portfolio that no longer exists is worse than spending the
+    tokens to write a new one.
+    """
+    day = attributed_day(datetime.now(timezone.utc))
+    await portfolio_cache.discard(session, user_id, _overview_key(day))
 
 
 def _llm_configured() -> bool:
@@ -236,6 +253,15 @@ async def overview(
     snapshot, holdings = exclusions.apply_to_snapshot(
         snapshot, holdings, await exclusions.safe_excluded_keys(session, user_id)
     )
+    # Manual holdings (B10, #55) are ordinary `Holding` rows too. The same
+    # metrics function has to see them, or the narrative describes a smaller
+    # portfolio than the dashboard beside it.
+    # The snapshot's totals gain them too: every share and every headline the
+    # metrics take off the snapshot must describe the same portfolio the
+    # holding-row metrics do (and the dashboard's headline, which includes them).
+    manual = await manual_holding_models(session, user_id)
+    holdings = [*holdings, *manual]
+    snapshot = manual_investment.add_to_snapshot(snapshot, manual)
 
     sips = await sips_task
     history = await _history(session, user_id)

@@ -35,7 +35,7 @@ from portfolio.goals import (
     goal_months,
     required_monthly,
 )
-from services import exclusions, manual_fd
+from services import exclusions, manual_fd, manual_investment
 from services import goals as goal_svc
 from services import snapshots as svc
 from services.manual_fd import today_ist
@@ -157,7 +157,7 @@ async def test_only_partial_days_means_no_corpus(db_session: AsyncSession) -> No
 
 
 async def test_corpus_is_adjusted_like_the_dashboard(db_session: AsyncSession) -> None:
-    """Excluded holdings off, manual FDs on: the figure the projection card starts from.
+    """Excluded holdings off, manual FDs and investments on: the projection card's figure.
 
     The same overlays `history_points` draws the net-worth line with, so the
     goal's corpus equals the history line's last complete point.
@@ -191,9 +191,22 @@ async def test_corpus_is_adjusted_like_the_dashboard(db_session: AsyncSession) -
         maturity_date=date(2028, 1, 1),
     )
     fd_value = manual_fd.value_row(fd, DAY_LATEST).current_value
+    # A manual investment (#55) valued on or before the day rides it too,
+    # as it does on the dashboard's headline figure.
+    await manual_investment.create_investment(
+        db_session,
+        USER,
+        kind="gold",
+        label="Sovereign gold",
+        invested_amount=None,
+        current_value=Decimal("12000"),
+        valued_on=DAY_LATEST,
+    )
 
     reading = await goal_svc.latest_corpus(db_session, USER, today=TODAY)
-    assert reading.value == Decimal("100000") - Decimal("30000") + fd_value
+    assert reading.value == (
+        Decimal("100000") - Decimal("30000") + fd_value + Decimal("12000")
+    )
 
     history = await svc.history_points(
         db_session,

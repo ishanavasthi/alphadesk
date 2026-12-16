@@ -20,6 +20,7 @@ import {
   getPortfolioSummary,
   listExclusions,
   listFds,
+  listInvestments,
   restoreHolding,
   startAuthLogin,
   type AllocationSlice,
@@ -28,6 +29,7 @@ import {
   type CapturedReading,
   type HoldingExclusion,
   type ManualFd,
+  type ManualInvestment,
   type OverviewComplete,
   type PortfolioHolding,
   type PortfolioSummary,
@@ -226,6 +228,12 @@ export interface PortfolioContextValue {
   fdsError: string | null;
   /** Re-read the list. Every write awaits this — the card owns no copy of a row. */
   refreshFds: () => Promise<void>;
+  /** Manually-entered non-FD holdings (issue #55), same contract as `fds`. */
+  investments: ManualInvestment[];
+  investmentsLoading: boolean;
+  investmentsNote: string | null;
+  investmentsError: string | null;
+  refreshInvestments: () => Promise<void>;
   /**
    * What the manual rows add to the net worth, or `null` when there are none.
    *
@@ -236,6 +244,8 @@ export interface PortfolioContextValue {
    * fresher of the two. Falls back to `summary.manual` before the list arrives.
    */
   manual: { total: number; count: number } | null;
+  /** The non-FD half of the same addition, from `summary.manual_investments`. */
+  manualInvestments: { total: number; count: number } | null;
   /** Holdings the reader excluded from every figure (#65's misreported FDs). */
   exclusions: HoldingExclusion[];
   /** `holdingKey(source, external_id)` of every excluded holding. */
@@ -321,6 +331,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const [fdsLoading, setFdsLoading] = useState(AUTH_ENABLED);
   const [fdsNote, setFdsNote] = useState<string | null>(null);
   const [fdsError, setFdsError] = useState<string | null>(null);
+
+  // Manual investments (issue #55). Same shape and reasons as the FD list:
+  // one cheap database read, re-read after every write.
+  const [investments, setInvestments] = useState<ManualInvestment[]>([]);
+  const [investmentsLoading, setInvestmentsLoading] = useState(AUTH_ENABLED);
+  const [investmentsNote, setInvestmentsNote] = useState<string | null>(null);
+  const [investmentsError, setInvestmentsError] = useState<string | null>(null);
 
   // Excluded holdings. One cheap database read like the FD list, re-read after
   // every write so the set on screen is always the server's.
@@ -562,6 +579,40 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refreshFds();
   }, [reload, refreshFds]);
+
+  /**
+   * Re-read the manual investment list (issue #55).
+   *
+   * The same contract as `refreshFds`: every write ends here, so what the card
+   * shows is the server's rows and never an optimistic copy. A failure is shown
+   * in the card, never as a page failure.
+   */
+  const refreshInvestments = useCallback(async () => {
+    if (!AUTH_ENABLED) return;
+    setInvestmentsLoading(true);
+    try {
+      const payload = await listInvestments();
+      setInvestments(payload.investments ?? []);
+      setInvestmentsNote(payload.note ?? null);
+      setInvestmentsError(null);
+    } catch (err) {
+      const failure = err as PortfolioError;
+      // A backend older than this card has no such route: that is "no rows",
+      // not a fault worth alarming the reader about.
+      setInvestments([]);
+      setInvestmentsError(
+        failure.status === 404
+          ? null
+          : failure.message || "Your manual investments could not be read.",
+      );
+    } finally {
+      setInvestmentsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshInvestments();
+  }, [reload, refreshInvestments]);
 
   const refreshExclusions = useCallback(async () => {
     if (!AUTH_ENABLED) return;
@@ -851,6 +902,22 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     }
     return null;
   }, [fds, fdsLoading, summary]);
+
+  // The non-FD half, same rule: the rows in hand beat the summary fetched at load.
+  const manualInvestments = useMemo<{ total: number; count: number } | null>(() => {
+    if (investments.length) {
+      const total = investments.reduce(
+        (sum, investment) => sum + (num(investment.current_value) ?? 0),
+        0,
+      );
+      return { total, count: investments.length };
+    }
+    const block = summary?.manual_investments;
+    if (investmentsLoading && block && block.count > 0) {
+      return { total: num(block.total) ?? 0, count: block.count };
+    }
+    return null;
+  }, [investments, investmentsLoading, summary]);
   // Never the whole-portfolio fallback while a drill-down is selected: that
   // would print portfolio-wide sectors under a "Within <asset type>" heading.
   const sectorSource =
@@ -890,7 +957,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
             fdsNote,
             fdsError,
             refreshFds,
+            investments,
+            investmentsLoading,
+            investmentsNote,
+            investmentsError,
+            refreshInvestments,
             manual,
+            manualInvestments,
             exclusions,
             excludedKeys,
             exclusionsNote,
@@ -931,7 +1004,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       fdsNote,
       fdsError,
       refreshFds,
+      investments,
+      investmentsLoading,
+      investmentsNote,
+      investmentsError,
+      refreshInvestments,
       manual,
+      manualInvestments,
       exclusions,
       excludedKeys,
       exclusionsNote,
@@ -1028,9 +1107,11 @@ async function loadHoldings(
 
   setLoadingHoldings(true);
   let byType = new Map<string, BatchBucket>();
+  let batches: BatchBucket[] = [];
   try {
     const response = await (inFlight ?? getPortfolioHoldingsAll(signal, fresh));
     if (signal.aborted) return [];
+    batches = response.buckets;
     byType = new Map(response.buckets.map((bucket) => [bucket.asset_type, bucket]));
   } catch (err) {
     // The whole batch failed (the summary already gated, so this is the
@@ -1053,6 +1134,23 @@ async function loadHoldings(
     if (!batch) return toBucket(assetType, meta, "error", [], null);
     return toBucket(assetType, meta, batch.status, batch.holdings, batch.retry_after);
   });
+  // Buckets the snapshot never reported but the backend returned anyway: they
+  // carry only manual rows (gold, unlisted equity, "other"…), which count
+  // toward net worth and so must appear in the table too (issue #55).
+  for (const batch of batches) {
+    if (wanted.has(batch.asset_type) || !batch.holdings.length) continue;
+    const label =
+      batch.asset_type === "UNKNOWN" ? "Other manual holdings" : typeLabel(batch.asset_type);
+    walked.push(
+      toBucket(
+        batch.asset_type,
+        { label, value: null },
+        batch.status,
+        batch.holdings,
+        batch.retry_after,
+      ),
+    );
+  }
   if (signal.aborted) return [];
   const throttled = walked.filter((bucket) => bucket.status === "rate_limited");
   setThrottle(

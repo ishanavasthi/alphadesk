@@ -64,6 +64,23 @@ export function pct(value: number | null, digits = 1): string {
 }
 
 /**
+ * `2027-03-14` → `14 Mar 2027`, without going through a timezone.
+ *
+ * Manual holdings carry plain calendar dates (`valued_on`, maturity), not
+ * instants: parsing them through `Date` would shift the day for anyone west of
+ * UTC. String in, string out.
+ */
+export function formatDay(iso: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  if (!match) return iso;
+  const months = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+  ];
+  return `${Number(match[3])} ${months[Number(match[2]) - 1]} ${match[1]}`;
+}
+
+/**
  * `10.2L` — the y-axis unit for a net-worth chart read by Indian users.
  *
  * Masked, this is the whole point of the feature: the trend *line* is a shape
@@ -124,6 +141,11 @@ const TYPE_LABELS: Record<string, string> = {
   AIF: "AIF",
   PMS: "PMS",
   PPF: "PPF",
+  // Manual-only classes (issue #55): M1 has no GOLD/UNLISTED type, so these
+  // ride `asset_type_raw` and need their own display labels.
+  GOLD: "Gold",
+  UNLISTED_EQUITY: "Unlisted equity",
+  OTHER: "Other",
 };
 
 export function typeLabel(assetType: string | null, raw?: string | null): string {

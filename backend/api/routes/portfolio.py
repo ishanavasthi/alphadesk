@@ -92,7 +92,7 @@ from portfolio.models import (
     derive_pnl,
     is_us_exposure,
 )
-from services import manual_fd, portfolio_cache
+from services import manual_fd, manual_investment, portfolio_cache
 from services.snapshots import (
     attributed_day,
     capture_if_missing,
@@ -627,6 +627,28 @@ async def _manual_holdings(
     return [_holding_json(h) for h in rows]
 
 
+async def manual_holding_models(
+    session: Optional[AsyncSession], user_id: str
+) -> list[Holding]:
+    """Both manual systems as M1 `Holding` rows, for the AI overview's metrics.
+
+    The overview computes concentration and counts from holding rows; a manual
+    holding is a holding, so leaving it out would make the narrative describe a
+    smaller portfolio than the dashboard beside it. Degrades to ``[]`` on any
+    failure for the same reason the merge above does.
+    """
+    if session is None:
+        return []
+    try:
+        return [
+            *await manual_fd.as_holdings(session, user_id),
+            *await manual_investment.as_holdings(session, user_id),
+        ]
+    except Exception:  # noqa: BLE001 - additive; never fails the overview
+        _log.warning("manual holding models unavailable", exc_info=True)
+        return []
+
+
 async def _manual_block(
     session: Optional[AsyncSession], user_id: str
 ) -> dict[str, Any]:
@@ -645,6 +667,49 @@ async def _manual_block(
         _log.warning("manual totals unavailable", exc_info=True)
         return {"total": "0", "fd_count": 0}
     return {"total": _num(total), "fd_count": count}
+
+
+async def _manual_investment_holdings(
+    session: Optional[AsyncSession], user_id: str
+) -> dict[str, list[dict[str, Any]]]:
+    """``user_id``'s non-FD manual rows, grouped by M1 asset type.
+
+    Grouped rather than listed because they merge into *many* buckets (a manual
+    EPF row belongs in the EPF bucket, gold in ``UNKNOWN``), and one database
+    read per request has to serve every bucket it touches. Never raises: like
+    the FD merge, it degrades to "no manual rows" with a warning rather than
+    taking down a holdings page the source already answered.
+    """
+    if session is None:
+        return {}
+    try:
+        rows = await manual_investment.as_holdings(session, user_id)
+    except Exception:  # noqa: BLE001 - see above
+        _log.warning("manual investment holdings unavailable", exc_info=True)
+        return {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for holding in rows:
+        grouped.setdefault(holding.asset_type.value, []).append(_holding_json(holding))
+    return grouped
+
+
+async def _manual_investment_block(
+    session: Optional[AsyncSession], user_id: str
+) -> dict[str, Any]:
+    """The summary's additive block for non-FD manual holdings.
+
+    Separate from ``manual`` on purpose: that block is B10's FD contract
+    (``total``/``fd_count``) and the FD card's fallback reads it literally.
+    Widening its meaning would make an FD figure quietly include a property.
+    """
+    if session is None:
+        return {"total": "0", "count": 0}
+    try:
+        total, count = await manual_investment.manual_total(session, user_id)
+    except Exception:  # noqa: BLE001 - additive; it never fails the page
+        _log.warning("manual investment totals unavailable", exc_info=True)
+        return {"total": "0", "count": 0}
+    return {"total": _num(total), "count": count}
 
 
 # --------------------------------------------------------------------------- #
@@ -673,7 +738,9 @@ async def summary(
 
     Card B10 adds one **additive** top-level block, ``manual``, carrying the
     total accrued value of the user's manually entered fixed deposits and how
-    many there are. It is computed per request on both paths (cache hit and
+    many there are. Issue #55 adds a second, ``manual_investments``, for the
+    user-supplied holdings whose value only they can state (gold, property, EPF
+    elsewhere…). Both are computed per request on both paths (cache hit and
     miss) and cached nowhere. Every vendor-derived field — ``net_worth``,
     ``by_asset_type``, all of it — passes through byte-identical: this module
     never recomputes the source's arithmetic, and a manual holding is a labelled
@@ -695,7 +762,11 @@ async def summary(
                 captured_at = await _last_captured_at(session, user_id)
             cached["last_captured_at"] = captured_at.isoformat() if captured_at else None
             # Manual deposits are recomputed per request and never cached (B10).
-            return {**cached, "manual": await _manual_block(session, user_id)}
+            return {
+                **cached,
+                "manual": await _manual_block(session, user_id),
+                "manual_investments": await _manual_investment_block(session, user_id),
+            }
         if session is not None:
             # Stale-while-revalidate (issue #72, phase 3): a row older than the
             # TTL but younger than `SUMMARY_STALE_MAX_SECONDS` is served
@@ -707,13 +778,26 @@ async def summary(
                 payload, fetched_at = stale
                 age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
                 if age <= SUMMARY_STALE_MAX_SECONDS:
+                    # The manual blocks are read before the rewrite is
+                    # scheduled: they are independent of it, and doing them
+                    # after would hand the background task enough loop turns to
+                    # finish before the response, turning a stale read into a
+                    # live one mid-flight (what test_summary_swr pins).
+                    manual = await _manual_block(session, user_id)
+                    manual_investments = await _manual_investment_block(
+                        session, user_id
+                    )
                     schedule_summary_revalidation(user_id, connector)
                     with span(request, DB):
                         captured_at = await _last_captured_at(session, user_id)
                     payload["last_captured_at"] = (
                         captured_at.isoformat() if captured_at else None
                     )
-                    return {**payload, "manual": await _manual_block(session, user_id)}
+                    return {
+                        **payload,
+                        "manual": manual,
+                        "manual_investments": manual_investments,
+                    }
 
     try:
         # `fresh` (the Refresh button) must reach the source, never a reading
@@ -724,7 +808,11 @@ async def summary(
         _fail(exc)
 
     # After the cache write, deliberately: the `manual` block is per-request.
-    return {**payload, "manual": await _manual_block(session, user_id)}
+    return {
+        **payload,
+        "manual": await _manual_block(session, user_id),
+        "manual_investments": await _manual_investment_block(session, user_id),
+    }
 
 
 @router.post("/capture")
@@ -942,6 +1030,9 @@ async def holdings_all(
     # Phase 1 — cache, strictly sequential. One request-scoped `AsyncSession`
     # is not concurrency-safe, so every statement that touches the database
     # runs here or in phase 3, never inside the concurrent phase 2.
+    # Manual investments are read once and grouped: they merge into many
+    # buckets (gold into UNKNOWN, EPF into EPF, …), so one read serves them all.
+    manual_by_type = await _manual_investment_holdings(session, user_id)
     buckets: dict[str, dict[str, Any]] = {}
     missing: list[AssetType] = []
     if not fresh:
@@ -950,6 +1041,9 @@ async def holdings_all(
             if rows is None:
                 missing.append(asset_type)
             else:
+                extra = manual_by_type.get(asset_type.value, [])
+                if extra:
+                    rows = [*rows, *extra]
                 buckets[asset_type.value] = {
                     "asset_type": asset_type.value,
                     "status": "ok",
@@ -973,8 +1067,8 @@ async def holdings_all(
     with fresh_reads(fresh):
         fetched = await asyncio.gather(*(_one(t) for t in missing))
     # Phase 3 — serialize + cache, sequential again. Only `ok` rows are
-    # cached, and the FD manual merge stays after the write (B10): manual rows
-    # are freshly valued on every read, never baked into the vendor answer.
+    # cached, and the manual merges stay after the write (B10, #55): manual
+    # rows are freshly valued on every read, never baked into the vendor answer.
     for asset_type, (status, rows, retry_after) in fetched:
         serialized = [_holding_json(h) for h in rows]
         if status == "ok":
@@ -993,13 +1087,36 @@ async def holdings_all(
                 manual = await _manual_holdings(session, user_id)
                 if manual:
                     serialized = [*serialized, *manual]
+        extra = manual_by_type.get(asset_type.value, [])
+        if extra:
+            serialized = [*serialized, *extra]
         buckets[asset_type.value] = {
             "asset_type": asset_type.value,
             "status": status,
             "holdings": serialized,
             "retry_after": retry_after,
         }
-    return {"buckets": [buckets[t.value] for t in ordered]}
+    # Manual rows in a bucket the source never reported (gold, unlisted
+    # equity and "other" land in UNKNOWN, which IND Money rarely reports; an
+    # EPF elsewhere when the source holds none) still count toward net worth,
+    # so they get a bucket of their own rather than vanishing from the table.
+    # Manual FDs ride the same rule when the source reports no FD bucket.
+    if AssetType.FD.value not in seen:
+        manual_fds = await _manual_holdings(session, user_id)
+        if manual_fds:
+            manual_by_type = {
+                **manual_by_type,
+                AssetType.FD.value: [*manual_fds, *manual_by_type.get(AssetType.FD.value, [])],
+            }
+    manual_only = [name for name in manual_by_type if name not in seen and manual_by_type[name]]
+    for name in manual_only:
+        buckets[name] = {
+            "asset_type": name,
+            "status": "ok",
+            "holdings": manual_by_type[name],
+            "retry_after": None,
+        }
+    return {"buckets": [*(buckets[t.value] for t in ordered), *(buckets[n] for n in manual_only)]}
 
 
 @router.get("/holdings")
@@ -1021,12 +1138,12 @@ async def holdings(
     Cached per asset type (issue #15), which is what makes a second visit to
     Holdings free: one bucket walk is most of the source's per-minute budget.
 
-    **FD is the one bucket with a second source.** The user's manually entered
-    deposits (card B10) are appended *after* the cache read and write, so they
-    are always freshly valued, never baked into the vendor's cached answer, and
-    a write to `/portfolio/fds` shows up on the very next read with no cache
-    invalidation anywhere. They carry ``source: "manual"``; every vendor row is
-    untouched, and every other asset type is byte-identical to before.
+    **Manual rows are the second source.** The user's fixed deposits (card B10)
+    and other user-supplied holdings (issue #55) are appended *after* the cache
+    read and write, so they are always fresh, never baked into the vendor's
+    cached answer, and a write to their CRUD routes shows up on the very next
+    read with no cache invalidation anywhere. They carry ``source: "manual"``;
+    every vendor row is untouched.
     """
     parsed = _asset_type(asset_type)
     key = portfolio_cache.holdings_key(parsed.value)
@@ -1061,6 +1178,9 @@ async def holdings(
             # just handed to the cache writer, and a manual row must never end
             # up inside a cached vendor answer.
             payload = {**payload, "holdings": [*payload["holdings"], *manual]}
+    extra = (await _manual_investment_holdings(session, user_id)).get(parsed.value, [])
+    if extra:
+        payload = {**payload, "holdings": [*payload["holdings"], *extra]}
     return payload
 
 

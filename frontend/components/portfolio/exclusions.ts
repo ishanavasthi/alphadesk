@@ -69,18 +69,18 @@ function derivePnl(current: number | null, invested: number | null): [string | n
 
 /**
  * The dashboard's net worth: the summary with excluded holdings taken out,
- * plus the reader's manual FDs — the headline figure, and the corpus the
+ * plus the reader's manual FDs and manual investments — the headline figure, and the corpus the
  * Projection card starts from. The Goal card's backend corpus is built the
  * same way from the latest complete snapshot (`services/goals.py`), so the
  * two cards start from the same kind of figure.
  */
 export function adjustedNetWorth(
   adjusted: ExclusionAdjustment,
-  manual: { total: number; count: number } | null,
+  ...manuals: ({ total: number; count: number } | null)[]
 ): number | null {
   const base = toNumber(adjusted.summary.net_worth) ?? toNumber(adjusted.summary.current_value);
   if (base === null) return null;
-  return manual && manual.count > 0 ? base + manual.total : base;
+  return manuals.reduce((sum, m) => (m && m.count > 0 ? sum + m.total : sum), base);
 }
 
 export function applyExclusions(

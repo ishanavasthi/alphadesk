@@ -643,3 +643,45 @@ async def test_deleting_the_user_leaves_zero_manual_fds(
     assert int(mine.scalar_one()) == 0
     # The other user's deposit is untouched — a cascade, not a truncate.
     assert [fd.user_id for fd in remaining] == [USER_B]
+
+
+async def test_a_write_discards_todays_saved_overview(
+    client: Any, clerk: rsa.RSAPrivateKey, db_env: Any
+) -> None:
+    """The AI overview's metrics include manual holdings (issue #55), so the
+
+    day's saved narrative must not outlive a change to them. This is the B10
+    route's half of that rule; the investments route pins the same mechanism
+    for POST/PATCH/DELETE in `test_api_manual_investment.py`.
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import text
+
+    from api.routes.overview import _overview_key
+    from db.models import utcnow
+    from services import portfolio_cache
+    from services.snapshots import attributed_day
+
+    key = _overview_key(attributed_day(datetime.now(timezone.utc)))
+
+    async def saved() -> Any:
+        async with db_env() as session:
+            return await portfolio_cache.get(session, USER_A, key)
+
+    async def save() -> None:
+        async with db_env() as session:
+            await session.execute(
+                text("INSERT INTO users (id, created_at) VALUES (:i, :t) ON CONFLICT DO NOTHING"),
+                {"i": USER_A, "t": utcnow()},
+            )
+            await session.commit()
+            await portfolio_cache.put(session, USER_A, key, {"narrative": []})
+
+    await save()
+    row = await _create(client, clerk, USER_A)
+    assert await saved() is None
+
+    await save()
+    await client.delete(f"/portfolio/fds/{row['id']}", headers=bearer(clerk, USER_A))
+    assert await saved() is None

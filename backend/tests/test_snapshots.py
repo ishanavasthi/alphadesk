@@ -32,7 +32,7 @@ from portfolio.errors import (
     UserScopeError,
 )
 from portfolio.models import AssetType, Holding, LinkHealth, PortfolioSnapshot
-from services import manual_fd, snapshots as svc
+from services import manual_fd, manual_investment, snapshots as svc
 
 USER = "local"
 
@@ -878,6 +878,101 @@ async def test_a_valuation_failure_also_degrades_to_vendor_points(
 
     assert {p.captured_on: p.total_value for p in points} == vendor
     assert real  # the patched-out original existed; the guard caught the boom
+
+
+# --------------------------------------------------------------------------- #
+# Manual investments in the trend (issue #55): a stated value rides every
+# captured day on or after its `valued_on`, and nothing before it
+# --------------------------------------------------------------------------- #
+async def _add_investment(
+    session: AsyncSession,
+    *,
+    valued_on: date,
+    value: str = "250000",
+    user_id: str = USER,
+) -> Any:
+    return await manual_investment.create_investment(
+        session,
+        user_id,
+        kind="gold",
+        label="Gold coins",
+        invested_amount=None,
+        current_value=Decimal(value),
+        valued_on=valued_on,
+    )
+
+
+async def test_a_manual_investment_lifts_every_point_from_its_valued_on(
+    db_session: AsyncSession,
+) -> None:
+    await _capture(db_session, now=PRIMARY_RUN - timedelta(days=1))
+    await _capture(db_session, now=PRIMARY_RUN)
+    vendor = await _vendor_points(db_session)
+    days = sorted(vendor)
+    assert len(days) == 2, "sanity"
+
+    await _add_investment(db_session, valued_on=date(2026, 1, 1), value="250000")
+    # Valued on the later day only: the earlier day must not gain it.
+    await _add_investment(db_session, valued_on=days[1], value="1000")
+    points = await svc.history_points(db_session, USER, days=90, now=PRIMARY_RUN)
+
+    assert {p.captured_on: p.total_value for p in points} == {
+        days[0]: vendor[days[0]] + Decimal("250000"),
+        days[1]: vendor[days[1]] + Decimal("251000"),
+    }
+
+
+async def test_another_users_investments_never_reach_this_users_history(
+    db_session: AsyncSession,
+) -> None:
+    await _capture(db_session, now=PRIMARY_RUN)
+    vendor = await _vendor_points(db_session)
+
+    await _add_investment(db_session, valued_on=date(2026, 1, 1), user_id="someone-else")
+    points = await svc.history_points(db_session, USER, days=90, now=PRIMARY_RUN)
+
+    assert {p.captured_on: p.total_value for p in points} == vendor
+
+
+async def test_a_failed_investment_read_costs_only_the_investments(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _capture(db_session, now=PRIMARY_RUN)
+    vendor = await _vendor_points(db_session)
+    fd = await _add_fd(db_session, start=date(2026, 8, 1), maturity=date(2027, 1, 1))
+    await _add_investment(db_session, valued_on=date(2026, 1, 1))
+
+    async def _boom(*_args: Any, **_kwargs: Any) -> list[Any]:
+        raise RuntimeError("manual investments down")
+
+    monkeypatch.setattr(manual_investment, "list_investments", _boom)
+    points = await svc.history_points(db_session, USER, days=90, now=PRIMARY_RUN)
+
+    assert {p.captured_on: p.total_value for p in points} == {
+        day: total + manual_fd.value_row(fd, day).current_value
+        for day, total in vendor.items()
+    }
+
+
+async def test_a_failed_deposit_valuation_keeps_the_investments(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await _capture(db_session, now=PRIMARY_RUN)
+    vendor = await _vendor_points(db_session)
+    await _add_fd(db_session, start=date(2026, 8, 1), maturity=date(2027, 1, 1))
+    await _add_investment(db_session, valued_on=date(2026, 1, 1), value="5000")
+
+    def _boom(fd: ManualFd, as_of: date) -> Any:
+        raise ValueError("unknown compounding convention")
+
+    monkeypatch.setattr(manual_fd, "value_row", _boom)
+    points = await svc.history_points(db_session, USER, days=90, now=PRIMARY_RUN)
+
+    assert {p.captured_on: p.total_value for p in points} == {
+        day: total + Decimal("5000") for day, total in vendor.items()
+    }
 
 
 # --------------------------------------------------------------------------- #

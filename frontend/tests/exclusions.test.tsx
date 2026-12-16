@@ -146,6 +146,11 @@ describe("adjustedNetWorth (the Projection card's corpus)", () => {
     ]);
     expect(adjustedNetWorth(excluded, null)).toBe(120000);
     expect(adjustedNetWorth(excluded, { total: 15500, count: 2 })).toBe(135500);
+    // Manual investments (#55) add on top, like the headline figure.
+    expect(
+      adjustedNetWorth(excluded, { total: 15500, count: 2 }, { total: 4500, count: 1 }),
+    ).toBe(140000);
+    expect(adjustedNetWorth(excluded, null, { total: 0, count: 0 })).toBe(120000);
   });
 
   it("matches the StatCards headline net worth", () => {
