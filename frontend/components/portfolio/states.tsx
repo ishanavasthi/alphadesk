@@ -51,12 +51,10 @@ function Gate({
  */
 export function ConnectGate({
   onConnect,
-  busy,
   error,
 }: {
   onConnect: () => void;
-  busy: boolean;
-  error: string | null;
+  error?: string | null;
 }) {
   return (
     <Gate glyph="⛓" title="Link your IND Money account">
@@ -83,8 +81,8 @@ export function ConnectGate({
         ))}
       </ul>
       <div className="flex flex-wrap items-center justify-center gap-2">
-        <Button variant="accent" onClick={onConnect} disabled={busy}>
-          {busy ? "Opening IND Money…" : "Continue to IND Money →"}
+        <Button variant="accent" onClick={onConnect}>
+          Continue to IND Money →
         </Button>
       </div>
       {error ? <p className="mt-3 text-xs text-[var(--adp-bad)]">{error}</p> : null}

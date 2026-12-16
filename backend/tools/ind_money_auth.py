@@ -1481,21 +1481,35 @@ async def complete_login(code: str, state: str) -> str:
     return pend["user_id"]
 
 
-async def purge_expired_pending() -> int:
+async def purge_expired_pending(session: Optional[AsyncSession] = None) -> int:
     """Delete ``oauth_pending`` rows past their TTL. Returns the row count.
 
     Housekeeping, not security: expiry is enforced on read, so a leftover row is
-    already useless. This is what stops the table growing on abandoned logins.
+    already useless. This is what stops the table growing on abandoned logins —
+    every cancelled Connect (and every prefetched URL the user never used, #92)
+    leaves an encrypted client secret and a PKCE verifier behind. Run by the
+    nightly ``/internal/prune``, which passes its own ``session``.
     """
     cutoff = utcnow() - timedelta(seconds=STATE_TTL_SECONDS)
-    async with _session() as session:
-        if session is None:
+    if session is not None:
+        return await _purge_pending_rows(session, cutoff)
+    if _pending_in_memory():
+        stale = [s for s, p in _PENDING_DEV.items() if p["created_at"] < cutoff]
+        for state in stale:
+            _PENDING_DEV.pop(state, None)
+        return len(stale)
+    async with _session() as owned:
+        if owned is None:
             return 0
-        result = await session.execute(
-            sa_delete(OAuthPending).where(OAuthPending.created_at < cutoff)
-        )
-        await session.commit()
-        return int(result.rowcount or 0)
+        return await _purge_pending_rows(owned, cutoff)
+
+
+async def _purge_pending_rows(session: AsyncSession, cutoff: datetime) -> int:
+    result = await session.execute(
+        sa_delete(OAuthPending).where(OAuthPending.created_at < cutoff)
+    )
+    await session.commit()
+    return int(result.rowcount or 0)
 
 
 __all__ = [

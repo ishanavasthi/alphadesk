@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { getAuthStatus, logoutAuth, startAuthLogin, wakeBackend } from "@/lib/api";
+import { getAuthStatus, logoutAuth, wakeBackend } from "@/lib/api";
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 
 /** Turn a fetch/HTTP failure into something a user can act on. */
@@ -83,7 +83,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const { begin: beginConsent, dialog: consentDialog } = useLinkConsent();
 
-  // The real OAuth start, run only after the consent screen is agreed.
+  // The real OAuth start runs when the consent screen opens (the URL is
+  // prefetched there); agreeing only navigates to it.
   //
   // This navigates the current tab, like every other OAuth flow a user has
   // seen. It used to open a 520x720 popup and poll `/auth/status` from the
@@ -93,18 +94,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // telling the user to close a window that was, in that case, their only tab.
   // The backend now redirects back to `/portfolio?ind=…`, so there is nothing
   // to poll for — the return trip carries the answer.
-  const runConnect = useCallback(async () => {
-    if (busy) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const url = await startAuthLogin();
-      window.location.href = url;
-    } catch (err) {
-      setError(describe(err));
-      setBusy(false);
-    }
-  }, [busy]);
+  const runConnect = useCallback((url: string) => {
+    window.location.href = url;
+  }, []);
 
   // The Connect button routes through consent, always. There is no path from
   // here to `/auth/login` that skips it (card L1).

@@ -176,6 +176,24 @@ async def test_purge_expired_pending_leaves_fresh_rows(
     assert remaining == [USER_A]
 
 
+async def test_purge_expired_pending_uses_a_passed_session(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """`/internal/prune` hands over its own session rather than opening one."""
+    stale = await auth.begin_login(USER_A, REDIRECT)
+    stale_state = parse_qs(urlsplit(stale).query)["state"][0]
+    async with db_env() as session:
+        await session.execute(
+            text("UPDATE oauth_pending SET created_at = :t WHERE state = :s"),
+            {"t": utcnow() - timedelta(minutes=11), "s": stale_state},
+        )
+        await session.commit()
+
+    async with db_env() as session:
+        assert await auth.purge_expired_pending(session) == 1
+        assert (await session.execute(select(OAuthPending))).first() is None
+
+
 # --------------------------------------------------------------------------- #
 # Cross-user isolation
 # --------------------------------------------------------------------------- #

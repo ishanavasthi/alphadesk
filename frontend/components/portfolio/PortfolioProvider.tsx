@@ -22,7 +22,6 @@ import {
   listFds,
   listInvestments,
   restoreHolding,
-  startAuthLogin,
   type AllocationSlice,
   type BatchBucket,
   type BatchHoldingsResponse,
@@ -314,7 +313,6 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const [sectorError, setSectorError] = useState<string | null>(null);
   const [sectorLoading, setSectorLoading] = useState(false);
 
-  const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const { begin: beginConsent, dialog: consentDialog } = useLinkConsent();
 
@@ -801,16 +799,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     return () => clearTimeout(timer);
   }, [captureState]);
 
-  const runConnect = useCallback(async () => {
-    setConnectBusy(true);
-    setConnectError(null);
-    try {
-      const url = await startAuthLogin();
-      window.location.href = url;
-    } catch (err) {
-      setConnectError((err as Error).message);
-      setConnectBusy(false);
-    }
+  // The OAuth URL is prefetched by the consent screen; agreeing navigates to it.
+  const runConnect = useCallback((url: string) => {
+    window.location.href = url;
   }, []);
 
   // The Connect button routes through the link-time consent screen (card L1) —
@@ -1028,7 +1019,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   if (phase === "connect") {
     return (
       <>
-        <ConnectGate onConnect={connect} busy={connectBusy} error={connectError} />
+        <ConnectGate onConnect={connect} error={connectError} />
         {consentDialog}
       </>
     );
