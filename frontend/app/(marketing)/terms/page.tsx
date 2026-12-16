@@ -12,7 +12,7 @@ export default function TermsPage() {
   return (
     <LegalPage
       title="Terms of Use"
-      updated="9 September 2026"
+      updated="16 December 2026"
       summary="AlphaDesk is a portfolio-analytics and research tool. It is descriptive only and is not investment advice; the research desk is a paper simulation and no real orders are ever placed. Sign-up is open to anyone and the code is open source. By using AlphaDesk you agree to these terms."
     >
       <section>
@@ -91,6 +91,19 @@ export default function TermsPage() {
           numbers are correct. This is a personal project with no uptime commitment: we may
           change, suspend or discontinue any part of the service at any time. See the{" "}
           <a href="/privacy">Privacy Policy</a> for what we store and how to delete it.
+        </p>
+      </section>
+
+      <section>
+        <h2>Error tracking</h2>
+        <p>
+          When something breaks, AlphaDesk sends a crash report to{" "}
+          <b className="font-semibold text-foreground">Sentry</b>, our error-tracking
+          subprocessor. The report contains the error message, its stack trace and the page route
+          &mdash; never your holdings, your net worth, broker tokens, cookies, query strings or
+          request bodies, which are stripped before the report leaves your browser and again on
+          the server. Error tracking is only active when the operator has configured it. The{" "}
+          <a href="/privacy">Privacy Policy</a> lists every subprocessor and what each receives.
         </p>
       </section>
 
