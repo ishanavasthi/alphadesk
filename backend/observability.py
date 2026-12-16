@@ -416,6 +416,9 @@ def init_sentry() -> bool:
             "traces_sample_rate": traces_sample_rate(),
             # Belt, not substitute: the scrubber in this module is the policy.
             "send_default_pii": False,
+            # Stack frames would otherwise carry every local's value — a
+            # handler's `holdings`, a token, a request body. Never send them.
+            "include_local_variables": False,
             "before_send": scrub_event,
             "before_breadcrumb": scrub_breadcrumb,
             # `before_send` does not see transaction (tracing) events; the same
@@ -431,6 +434,25 @@ def init_sentry() -> bool:
         return False
     log.info("Sentry error tracking initialised")
     return True
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def _log_safe(value: str, limit: int) -> str:
+    """Make a caller-supplied string safe for a single log line.
+
+    Every control character (CR, LF, ESC, NUL, the Unicode line/paragraph
+    separators...) is replaced by its escaped form, so injected text cannot
+    start a new, forged log record or emit terminal escapes, and the result is
+    capped at ``limit`` characters.
+    """
+    escaped = _CONTROL_CHARS.sub(
+        lambda m: m.group().encode("unicode_escape").decode("ascii"), value
+    )
+    if len(escaped) > limit:
+        escaped = escaped[:limit] + "...[truncated]"
+    return escaped
 
 
 def report_client_error(payload: Mapping[str, Any]) -> bool:
@@ -455,11 +477,13 @@ def report_client_error(payload: Mapping[str, Any]) -> bool:
     if sentry_sdk is None or not sentry_sdk.is_initialized():
         # No DSN in this deployment: the report is still useful in the server
         # log, and the fields are already scrubbed.
+        # The fields are caller-controlled: `_log_safe` escapes CR/LF and other
+        # control characters so a report cannot forge extra log lines.
         log.warning(
             "client error (Sentry not configured): source=%s route=%s message=%s",
-            clean["source"],
-            clean["route"],
-            clean["message"],
+            _log_safe(clean["source"], 40),
+            _log_safe(clean["route"], 200),
+            _log_safe(clean["message"], 500),
         )
         return False
 

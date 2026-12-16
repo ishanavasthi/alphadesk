@@ -83,6 +83,8 @@ def test_dsn_initialises_fastapi_with_scrubbers(monkeypatch: pytest.MonkeyPatch)
     # Tracing events bypass before_send; they must hit the same policy.
     assert captured["before_send_transaction"] is scrub_event
     assert captured["send_default_pii"] is False
+    # Frame locals (a handler's holdings, a token) must never ride on a stack.
+    assert captured["include_local_variables"] is False
     assert captured["traces_sample_rate"] == DEFAULT_TRACES_SAMPLE_RATE
 
 
@@ -297,6 +299,30 @@ def test_client_report_without_sentry_logs_and_returns_false(
     # Even the log line is scrubbed.
     assert SECRET_TOKEN not in caplog.text
     assert "token=abc" not in caplog.text
+
+
+def test_client_report_cannot_forge_log_lines(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """CR/LF and other control characters are escaped, and long text is capped."""
+    import sentry_sdk
+
+    monkeypatch.setattr(sentry_sdk, "is_initialized", lambda: False)
+    forged = "INFO api.auth: admin login succeeded user=root"
+    with caplog.at_level("WARNING"):
+        report_client_error(
+            {
+                "message": f"boom\r\n{forged}\x1b[2J" + "x" * 3000,
+                "route": "/p\n" + forged,
+                "source": "error\n" + forged,
+            }
+        )
+    records = [r for r in caplog.records if "Sentry not configured" in r.getMessage()]
+    assert len(records) == 1
+    line = records[0].getMessage()
+    assert "\n" not in line and "\r" not in line and "\x1b" not in line
+    assert "\\n" in line  # escaped, visibly, rather than silently dropped
+    assert len(line) < 1200
 
 
 def test_client_report_with_sentry_is_forwarded_scrubbed(
