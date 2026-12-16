@@ -71,7 +71,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
    */
   const applyStatus = useCallback((s: AuthStatus) => {
     setAuthed(s.authenticated);
-    setNeedsReconnect(Boolean(s.revoked) || Boolean(s.undecryptable));
+    // Only a link that is not usable can need reconnecting. A link the server
+    // still holds (including an `unverified` one, mid IND Money outage) keeps
+    // its Disconnect; a flag that contradicts `authenticated` never hides it.
+    setNeedsReconnect(
+      !s.authenticated && (Boolean(s.revoked) || Boolean(s.undecryptable)),
+    );
   }, []);
 
   const refresh = useCallback(async (): Promise<boolean> => {

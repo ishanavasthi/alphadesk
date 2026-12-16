@@ -159,3 +159,29 @@ async def test_relink_invalidates_the_users_cached_summary(
             await portfolio_cache.get(session, USER, portfolio_cache.summary_key())
             is None
         )
+
+
+# --------------------------------------------------------------------------- #
+# Disconnect leads to Connect, not Reconnect
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("route", ["/auth/logout", "/auth/unlink"])
+async def test_status_after_disconnect_is_not_linked_not_revoked(
+    db_env: Any,
+    client: Any,
+    clerk: rsa.RSAPrivateKey,
+    broker: FakeBroker,
+    route: str,
+) -> None:
+    """Issue #80: after Disconnect the next status said `revoked`, so the user
+    was offered Reconnect instead of the normal Connect."""
+    await _link(client, clerk, USER)
+    before = await client.get("/auth/status", headers=bearer(clerk, USER))
+    assert before.json()["authenticated"] is True
+
+    gone = await client.post(route, headers=bearer(clerk, USER))
+    assert gone.status_code == 200, gone.text
+
+    after = (await client.get("/auth/status", headers=bearer(clerk, USER))).json()
+    assert after["authenticated"] is False
+    assert after["revoked"] is False
+    assert await get_connector(USER).link_health(USER) is LinkHealth.NEEDS_RELINK

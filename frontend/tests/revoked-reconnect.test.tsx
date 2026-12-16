@@ -75,6 +75,20 @@ describe("a dead IND Money link reconnects, it does not disconnect", () => {
     expect(chip.getAttribute("title")).not.toMatch(/Disconnect/);
   });
 
+  it("a link that is only failing to renew (an outage) still disconnects, never reconnects", () => {
+    // The backend reports a transient refresh failure as `expiring`, not as a
+    // dead link (issue #80).
+    const reconnect = vi.fn();
+    bar("expiring", reconnect);
+
+    const chip = screen.getByRole("button", { name: /IND Money · renewing/ });
+    expect(chip.getAttribute("title")).toMatch(/Disconnect/);
+    fireEvent.click(chip);
+
+    expect(reconnect).not.toHaveBeenCalled();
+    expect(screen.getByText(/Disconnect IND Money\?/)).toBeTruthy();
+  });
+
   it("keeps the live link's disconnect dialog unchanged (issue #13)", () => {
     bar("linked");
 

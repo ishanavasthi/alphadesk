@@ -83,3 +83,47 @@ describe("the Lab's dead-link state", () => {
     expect(screen.queryByText(/IND Money · reconnect/)).toBeNull();
   });
 });
+
+describe("after Disconnect, and through an IND Money outage", () => {
+  it("a disconnected user sees plain Connect, not Reconnect", async () => {
+    getAuthStatus.mockResolvedValue({ authenticated: true, revoked: false });
+    const view = renderBar();
+
+    fireEvent.click(await screen.findByRole("button", { name: /IND Money · linked/ }));
+    await waitFor(() => expect(logoutAuth).toHaveBeenCalledTimes(1));
+
+    expect(await screen.findByText(/Connect IND Money/)).toBeTruthy();
+    expect(screen.queryByText(/IND Money · reconnect/)).toBeNull();
+
+    // The next status check (a reload) answers what the backend now says
+    // after an unlink: nothing linked, nothing revoked.
+    getAuthStatus.mockResolvedValue({ authenticated: false, revoked: false });
+    view.unmount();
+    renderBar();
+    expect(await screen.findByText(/Connect IND Money/)).toBeTruthy();
+    expect(screen.queryByText(/IND Money · reconnect/)).toBeNull();
+  });
+
+  it("an unverified (transiently failing) link keeps Disconnect and offers no Reconnect", async () => {
+    getAuthStatus.mockResolvedValue({
+      authenticated: true,
+      revoked: false,
+      unverified: true,
+    });
+
+    renderBar();
+
+    const chip = await screen.findByRole("button", { name: /IND Money · linked/ });
+    expect(chip.getAttribute("title")).toMatch(/Disconnect/);
+    expect(screen.queryByText(/IND Money · reconnect/)).toBeNull();
+  });
+
+  it("never lets a stray revoked flag hide Disconnect on a working link", async () => {
+    getAuthStatus.mockResolvedValue({ authenticated: true, revoked: true });
+
+    renderBar();
+
+    expect(await screen.findByRole("button", { name: /IND Money · linked/ })).toBeTruthy();
+    expect(screen.queryByText(/IND Money · reconnect/)).toBeNull();
+  });
+});

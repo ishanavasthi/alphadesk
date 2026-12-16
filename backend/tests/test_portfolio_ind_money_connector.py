@@ -655,7 +655,22 @@ async def test_a_transient_auth_failure_is_not_reported_as_revoked():
         transport=FixtureTransport(), clock=lambda: NOW, sleep=Sleeper(),
         auth_status=flaky,
     )
-    assert await c.link_health(USER) is LinkHealth.NEEDS_RELINK
+    # Not a dead link either: NEEDS_RELINK would offer Reconnect and hide
+    # Disconnect for a grant that still works (issue #80).
+    assert await c.link_health(USER) is LinkHealth.EXPIRING
+
+
+@pytest.mark.asyncio
+async def test_an_unverified_link_is_not_a_dead_link():
+    """`status_verified` holds the credentials through a transient refresh
+    failure and says so with `unverified` (issue #80)."""
+    c = IndMoneyConnector(
+        transport=FixtureTransport(), clock=lambda: NOW, sleep=Sleeper(),
+        auth_status=_status(
+            authenticated=True, expires_in_sec=-30, unverified=True, revoked=False
+        ),
+    )
+    assert await c.link_health(USER) is LinkHealth.EXPIRING
 
 
 # --------------------------------------------------------------------------
