@@ -1,9 +1,9 @@
 """Request rate limits on the expensive surfaces (card L1).
 
 The middleware answers **429** past two ceilings — a per-caller cap and a global
-cap — on `/analyze`, `/portfolio/overview`, `/auth/login` and the browser error
-intake `/internal/client-error`. This is the request-rate limit; it is distinct
-from the overview's daily *spend* cap
+cap — on `/analyze`, `/portfolio/overview` and `/auth/login`, and separately (its
+own IP-keyed counter) on the browser error intake `/internal/client-error`. This
+is the request-rate limit; it is distinct from the overview's daily *spend* cap
 (`test_overview_api.py::test_overview_over_spend_cap_degrades`), which degrades
 rather than erroring because A1 forbids an error there.
 
@@ -20,7 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from api.main import app
-from api.ratelimit import GUARDED_PATHS, reset_rate_limits
+from api.ratelimit import CLIENT_ERROR_PATH, GUARDED_PATHS, reset_rate_limits
 
 
 @pytest.fixture(autouse=True)
@@ -169,13 +169,76 @@ def test_a_preflight_answer_is_reusable_for_two_hours(client: TestClient) -> Non
 def test_guarded_surfaces() -> None:
     """Every guarded path is named here; adding one is a deliberate edit.
 
-    The first three are the paid surfaces. `/internal/client-error` (issue #62)
-    costs nothing per call but is a public anonymous write, so it shares the
-    cap to keep an error loop from flooding the log or the Sentry quota.
+    The browser error intake (issue #62) is deliberately *not* in this set: it
+    has its own counter (see the client-error tests below).
     """
-    assert set(GUARDED_PATHS) == {
-        "/analyze",
-        "/portfolio/overview",
-        "/auth/login",
-        "/internal/client-error",
-    }
+    assert set(GUARDED_PATHS) == {"/analyze", "/portfolio/overview", "/auth/login"}
+    assert CLIENT_ERROR_PATH == "/internal/client-error"
+
+
+_REPORT = {"message": "boom", "source": "error"}
+
+
+def test_flooding_the_error_intake_does_not_lock_out_paid_surfaces(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An anonymous flood of error reports cannot 429 `/analyze` or `/auth/login`.
+
+    Same IP, same Authorization header and tiny caps on both counters: the
+    intake trips its own cap, and the shared budget is untouched by it.
+    """
+    monkeypatch.setenv("RATE_LIMIT_PER_CALLER_MAX", "2")
+    monkeypatch.setenv("RATE_LIMIT_GLOBAL_MAX", "2")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "3")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
+
+    statuses = [
+        client.post(CLIENT_ERROR_PATH, json=_REPORT).status_code for _ in range(20)
+    ]
+    assert statuses[:3] == [202, 202, 202]
+    assert set(statuses[3:]) == {429}
+
+    assert _post(client, "/auth/login").status_code != 429
+    assert _post(client, "/analyze", json={}).status_code != 429
+
+
+def test_paid_surface_traffic_does_not_consume_the_error_intake_cap(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_PER_CALLER_MAX", "1000")
+    monkeypatch.setenv("RATE_LIMIT_GLOBAL_MAX", "1000")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "1")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1")
+    for _ in range(5):
+        _post(client, "/auth/login")
+    assert client.post(CLIENT_ERROR_PATH, json=_REPORT).status_code == 202
+
+
+def test_rotating_authorization_does_not_bypass_the_error_intake_cap(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The intake keys on client IP: a fresh bearer per request is the same caller."""
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "3")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
+
+    statuses = [
+        client.post(
+            CLIENT_ERROR_PATH,
+            json=_REPORT,
+            headers={"Authorization": f"Bearer rotated-{i}"},
+        ).status_code
+        for i in range(10)
+    ]
+    assert statuses[:3] == [202, 202, 202]
+    assert set(statuses[3:]) == {429}
+
+
+def test_error_intake_global_cap_trips_across_ips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Distinct IPs each get their own slot, but the intake's global cap still binds."""
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "1000")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "2")
+    statuses = []
+    for i in range(4):
+        with TestClient(app, client=(f"203.0.113.{i}", 50000)) as c:
+            statuses.append(c.post(CLIENT_ERROR_PATH, json=_REPORT).status_code)
+    assert statuses == [202, 202, 429, 429]

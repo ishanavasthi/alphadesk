@@ -13,8 +13,9 @@ nothing, it accepts a crash description from an anonymous browser. Guarding it
 with a secret would mean shipping the secret to every browser. What it gets
 instead is the three cheap defences that actually apply to a public write:
 
-- **rate-limited** by ``api.ratelimit`` (the path is in ``GUARDED_PATHS``), so a
-  loop cannot flood the log or the Sentry quota;
+- **rate-limited** by ``api.ratelimit`` in its own IP-keyed counter (separate
+  from ``/analyze`` and ``/auth/login``, so a flood here cannot lock users out
+  there), so a loop cannot flood the log or the Sentry quota;
 - **body-size-capped** at :data:`MAX_CLIENT_ERROR_BYTES`, enforced on the
   declared ``Content-Length`` *and* while streaming the body, so a chunked
   request cannot sneak past it;

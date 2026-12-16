@@ -7,6 +7,10 @@ runaway client (or an attacker) would point at:
 - ``POST /portfolio/overview`` — an OpenAI multi-agent narrative;
 - ``POST /auth/login`` — an OAuth round-trip and a dynamic client registration.
 
+It also caps the anonymous browser error intake ``POST /internal/client-error``
+(issue #62) — in a separate, IP-keyed counter so flooding it cannot touch the
+budget of the three above (see :data:`CLIENT_ERROR_PATH`).
+
 This middleware caps them. It is a **request-rate** limit — "how many calls in a
 window" — and it answers **429** past the ceiling, distinct from the overview's
 *spend* cap (`agents.portfolio.spend`), which counts LLM generations per day and
@@ -39,20 +43,22 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 #: The surfaces this middleware guards, matched as exact path prefixes.
-#: `/internal/client-error` is not a paid surface but is a public, anonymous
-#: write (issue #62): the cap is what keeps a browser error loop from flooding
-#: the log or the Sentry quota.
-GUARDED_PATHS: tuple[str, ...] = (
-    "/analyze",
-    "/portfolio/overview",
-    "/auth/login",
-    "/internal/client-error",
-)
+GUARDED_PATHS: tuple[str, ...] = ("/analyze", "/portfolio/overview", "/auth/login")
+
+#: The browser error intake (issue #62). Not a paid surface but a public,
+#: anonymous write, so it is capped too — in its **own** counter, never the one
+#: above: an anonymous flood of error reports must not be able to burn the
+#: global budget and 429 every user's `/analyze` or `/auth/login`. It is keyed
+#: on client IP only, never the Authorization header, because a caller can send
+#: a fresh header per request for free and would otherwise get a fresh key.
+CLIENT_ERROR_PATH = "/internal/client-error"
 
 _WINDOW_ENV = "RATE_LIMIT_WINDOW_SECONDS"
 _PER_CALLER_ENV = "RATE_LIMIT_PER_CALLER_MAX"
 _GLOBAL_ENV = "RATE_LIMIT_GLOBAL_MAX"
 _ENABLED_ENV = "RATE_LIMIT_ENABLED"
+_CLIENT_ERROR_PER_IP_ENV = "CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX"
+_CLIENT_ERROR_GLOBAL_ENV = "CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX"
 
 #: Deliberately generous. The point is to stop a loop or a flood, not to police
 #: honest use — a human clicking Connect or refreshing an overview never gets
@@ -60,6 +66,9 @@ _ENABLED_ENV = "RATE_LIMIT_ENABLED"
 _DEFAULT_WINDOW = 60
 _DEFAULT_PER_CALLER = 60
 _DEFAULT_GLOBAL = 600
+#: A browser sends at most 5 reports per page load (`lib/errorReporter.ts`).
+_DEFAULT_CLIENT_ERROR_PER_IP = 30
+_DEFAULT_CLIENT_ERROR_GLOBAL = 300
 
 
 def _int_env(name: str, default: int) -> int:
@@ -124,11 +133,15 @@ class _FixedWindow:
 
 
 _WINDOW = _FixedWindow()
+#: Separate state for :data:`CLIENT_ERROR_PATH`, so it shares nothing with
+#: :data:`_WINDOW` — not the per-caller counts and not the global total.
+_CLIENT_ERROR_WINDOW = _FixedWindow()
 
 
 def reset_rate_limits() -> None:
     """Clear all counters. For tests and between deployments."""
     _WINDOW.reset()
+    _CLIENT_ERROR_WINDOW.reset()
 
 
 def _caller_key(scope: Scope) -> str:
@@ -143,6 +156,16 @@ def _caller_key(scope: Scope) -> str:
         if name == b"authorization" and value:
             digest = hashlib.sha256(value).hexdigest()[:16]
             return f"tok:{digest}"
+    return _ip_key(scope)
+
+
+def _ip_key(scope: Scope) -> str:
+    """The client IP as the ASGI server reports it.
+
+    This is ``scope["client"]``, which uvicorn rewrites from ``X-Forwarded-For``
+    only for proxies it trusts (``--forwarded-allow-ips``); the raw header is
+    never read here, because an untrusted caller can set it to anything.
+    """
     client = scope.get("client")
     host = client[0] if client else "unknown"
     return f"ip:{host}"
@@ -167,15 +190,22 @@ class RateLimitMiddleware:
             await self.app(scope, receive, send)
             return
         path = scope.get("path", "")
-        if not any(path.startswith(p) for p in GUARDED_PATHS):
+        window = _int_env(_WINDOW_ENV, _DEFAULT_WINDOW)
+        if path.startswith(CLIENT_ERROR_PATH):
+            limiter = _CLIENT_ERROR_WINDOW
+            per_caller = _int_env(_CLIENT_ERROR_PER_IP_ENV, _DEFAULT_CLIENT_ERROR_PER_IP)
+            global_max = _int_env(_CLIENT_ERROR_GLOBAL_ENV, _DEFAULT_CLIENT_ERROR_GLOBAL)
+            key = _ip_key(scope)
+        elif any(path.startswith(p) for p in GUARDED_PATHS):
+            limiter = _WINDOW
+            per_caller = _int_env(_PER_CALLER_ENV, _DEFAULT_PER_CALLER)
+            global_max = _int_env(_GLOBAL_ENV, _DEFAULT_GLOBAL)
+            key = _caller_key(scope)
+        else:
             await self.app(scope, receive, send)
             return
 
-        window = _int_env(_WINDOW_ENV, _DEFAULT_WINDOW)
-        per_caller = _int_env(_PER_CALLER_ENV, _DEFAULT_PER_CALLER)
-        global_max = _int_env(_GLOBAL_ENV, _DEFAULT_GLOBAL)
-        key = _caller_key(scope)
-        retry_after = _WINDOW.hit(
+        retry_after = limiter.hit(
             key,
             per_caller_max=per_caller,
             global_max=global_max,
@@ -203,4 +233,4 @@ class RateLimitMiddleware:
         await self.app(scope, receive, send)
 
 
-__all__ = ["GUARDED_PATHS", "RateLimitMiddleware", "reset_rate_limits"]
+__all__ = ["CLIENT_ERROR_PATH", "GUARDED_PATHS", "RateLimitMiddleware", "reset_rate_limits"]

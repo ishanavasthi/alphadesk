@@ -141,11 +141,12 @@ def test_a_secret_in_an_accepted_message_is_scrubbed_before_it_is_logged(
 def test_the_intake_is_rate_limited(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The public write is capped by the same middleware as the paid surfaces."""
+    """The public write is capped by the rate-limit middleware, in its own
+    IP-keyed counter (separation from the paid surfaces is in test_ratelimit)."""
     monkeypatch.setenv("RATE_LIMIT_ENABLED", "1")
     monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "3600")
-    monkeypatch.setenv("RATE_LIMIT_PER_CALLER_MAX", "2")
-    monkeypatch.setenv("RATE_LIMIT_GLOBAL_MAX", "1000")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "2")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
 
     statuses = [client.post(URL, json=_valid()).status_code for _ in range(5)]
     assert statuses.count(429) >= 1
