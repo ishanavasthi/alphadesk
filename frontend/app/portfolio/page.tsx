@@ -114,13 +114,13 @@ export default function PortfolioOverviewPage() {
           its contributions are a flat monthly input until the flow series
           exists. */}
       <div className="mt-4">
-        <Projection corpus={adjustedNetWorth(adjusted, manual)} />
+        <Projection corpus={adjustedNetWorth(adjusted, manual, manualInvestments)} />
       </div>
 
       {/* The same walk pointed at a target and a year instead of a horizon:
           the projection says what the assumptions produce, this says what a
           goal needs. Its corpus is the latest complete snapshot total on the
-          same basis as the projection's (exclusions off, manual FDs on),
+          same basis as the projection's (exclusions off, manual FDs and investments on),
           dated on the card, and it says `unknown` rather than planning from
           nothing. */}
       <div className="mt-4">

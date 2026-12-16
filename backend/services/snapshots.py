@@ -953,7 +953,8 @@ async def adjusted_points(
     since: date,
 ) -> list[HistoryPoint]:
     """Captured totals as the dashboard reads them: excluded holdings off,
-    manual fixed deposits on, each valued for its own day.
+    manual fixed deposits and manual investments on, each valued for its own
+    day.
 
     The one place both overlays are applied to a captured total, so the
     history line and the goal's corpus (``services.goals``) cannot disagree.
