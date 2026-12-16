@@ -238,3 +238,31 @@ export function PortfolioLoadingState() {
     </div>
   );
 }
+
+/**
+ * The first read could not start, and there is nothing to paint (issue #78).
+ *
+ * Either Clerk never finished loading (its script was blocked or the network
+ * dropped) or it reported a signed-in session but handed back no token. Both
+ * used to leave the loading skeleton up forever; this says so and offers Retry.
+ */
+export function PortfolioStalledState({
+  reason,
+  onRetry,
+}: {
+  reason: "identity" | "token";
+  onRetry: () => void;
+}) {
+  return (
+    <Gate glyph="⚠" title="Your portfolio is taking too long to load">
+      <p className="mb-3.5 text-[13px] text-muted-foreground">
+        {reason === "identity"
+          ? "Sign-in hasn't finished loading. Check your connection and try again; if this keeps happening, reload the page."
+          : "Your sign-in session didn't return a token. Try again; if this keeps happening, sign out and back in."}
+      </p>
+      <Button variant="outline" onClick={onRetry}>
+        Retry
+      </Button>
+    </Gate>
+  );
+}

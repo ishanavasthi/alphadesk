@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 
 /**
@@ -55,7 +55,11 @@ import {
   getPortfolioHoldingsAll,
   getPortfolioSummary,
 } from "@/lib/api";
-import { setIdentitySnapshot, setSessionTokenGetter } from "@/lib/auth";
+import {
+  IDENTITY_TIMEOUT_MS,
+  setIdentitySnapshot,
+  setSessionTokenGetter,
+} from "@/lib/auth";
 
 const slice = (label: string, assetType: string, value: string) => ({
   label,
@@ -320,5 +324,88 @@ describe("identity-aware cold load (issue #78)", () => {
     expect(vi.mocked(getPortfolioSummary).mock.calls[2][1]).toBe(true);
     // Let the deliberate re-read finish before the test ends.
     await waitFor(() => expect(screen.getByText(/settled/)).toBeTruthy());
+  });
+});
+
+/**
+ * A cold load that cannot proceed must not wait forever (issue #78 follow-up).
+ *
+ * Two dead ends used to leave the skeleton up indefinitely: Clerk never
+ * reporting `isLoaded` (script blocked, network gone), and a signed-in Clerk
+ * handing back no token (the 401 then waited for an identity change that
+ * would never come). Both now end in a visible Retry.
+ */
+describe("a stalled cold load offers Retry", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("shows Retry when Clerk never loads, and Retry waits again", async () => {
+    vi.useFakeTimers();
+    setIdentitySnapshot({ isLoaded: false, isSignedIn: false, userId: null });
+    mount();
+    expect(screen.getByText("Reading your portfolio…")).toBeTruthy();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(IDENTITY_TIMEOUT_MS - 1);
+    });
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(screen.getByText(/Sign-in hasn't finished loading/)).toBeTruthy();
+    expect(vi.mocked(getPortfolioSummary)).not.toHaveBeenCalled();
+
+    // Retry goes back to waiting, with a fresh timeout...
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    });
+    expect(screen.getByText("Reading your portfolio…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+    // ...and Clerk landing late still completes the load.
+    vi.useRealTimers();
+    setSessionTokenGetter(async () => "session-token");
+    await act(async () => {
+      setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    });
+    await waitFor(() => expect(screen.getByText(/buckets:1 idle/)).toBeTruthy());
+  });
+
+  it("keeps a painted reading rather than replacing it with Retry", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    (await loadOnce()).unmount();
+
+    vi.useFakeTimers();
+    setIdentitySnapshot({ isLoaded: false, isSignedIn: false, userId: null });
+    mount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(IDENTITY_TIMEOUT_MS * 2);
+    });
+    expect(screen.getByText(/worth:1000000.0/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("shows Retry when a signed-in session yields no token, and Retry reads again", async () => {
+    setIdentitySnapshot({ isLoaded: true, isSignedIn: true, userId: "user-1" });
+    setSessionTokenGetter(async () => null);
+    vi.mocked(getPortfolioSummary).mockRejectedValueOnce(
+      new PortfolioError(401, "unauthorized", "Not signed in."),
+    );
+
+    mount();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy());
+    expect(screen.getByText(/didn't return a token/)).toBeTruthy();
+    // Not the signed-out gate: a missing token is not proof of anything.
+    // (`sessionToken()` answers null here regardless of the getter: the real
+    // module's flag is off in tests, which is exactly the "no token" case.)
+    expect(screen.queryByText("Not signed in")).toBeNull();
+
+    setSessionTokenGetter(async () => "session-token");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByText(/buckets:1 idle/)).toBeTruthy());
+    expect(vi.mocked(getPortfolioSummary)).toHaveBeenCalledTimes(2);
   });
 });

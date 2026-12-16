@@ -37,6 +37,7 @@ import {
 } from "@/lib/api";
 import {
   AUTH_ENABLED,
+  IDENTITY_TIMEOUT_MS,
   getIdentitySnapshot,
   sessionToken,
   subscribeIdentity,
@@ -55,6 +56,7 @@ import {
   ConnectGate,
   LockedState,
   PortfolioLoadingState,
+  PortfolioStalledState,
   SourceErrorState,
   UnauthorizedState,
 } from "@/components/portfolio/states";
@@ -185,7 +187,20 @@ function visibleMemory(): LastKnown | null {
   return lastKnown;
 }
 
-type Phase = "loading" | "ready" | "locked" | "unauthorized" | "connect" | "error";
+type Phase =
+  | "loading"
+  | "ready"
+  | "locked"
+  | "unauthorized"
+  | "connect"
+  | "error"
+  // The first read cannot proceed and nothing is painted: Clerk never finished
+  // loading, or it is signed in but handed back no token (issue #78). Retry
+  // re-runs the load instead of leaving the skeleton up forever.
+  | "stalled";
+
+/** Why the first read stalled, which picks the copy on the Retry screen. */
+type StallReason = "identity" | "token";
 
 type BucketStatus = "ok" | "unsupported" | "unverified" | "rate_limited" | "error";
 
@@ -330,6 +345,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     AUTH_ENABLED && seed ? "ready" : "loading",
   );
   const [errorMessage, setErrorMessage] = useState("");
+  const [stallReason, setStallReason] = useState<StallReason>("identity");
   const [summary, setSummary] = useState<PortfolioSummary | null>(
     seed?.summary ?? null,
   );
@@ -476,7 +492,14 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     // go out tokenless. Identity is a dependency, so this re-runs when it lands.
     if (!identityResolved) {
       setRevalidating(false);
-      return;
+      // ...but not forever. With nothing painted, a Clerk that never loads
+      // would leave the skeleton up indefinitely; past the timeout show a
+      // Retry instead. A painted reading stays painted (functional update).
+      const timer = setTimeout(() => {
+        setStallReason("identity");
+        setPhase((current) => (current === "loading" ? "stalled" : current));
+      }, IDENTITY_TIMEOUT_MS);
+      return () => clearTimeout(timer);
     }
 
     setCooldown(REFRESH_COOLDOWN_S);
@@ -564,8 +587,15 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           const token = await sessionToken();
           if (signal.aborted) return;
           if (token === null) {
-            if (lastKnown !== null) setPhase("ready");
-            // No memory: stay on the skeleton; the identity re-run retries.
+            if (lastKnown !== null) {
+              setPhase("ready");
+            } else {
+              // No memory and no token: nothing will re-run this on its own
+              // when identity has already landed, so offer a Retry rather than
+              // a skeleton that never resolves.
+              setStallReason("token");
+              setPhase("stalled");
+            }
           } else {
             resetPortfolioMemory();
             setPhase("unauthorized");
@@ -803,6 +833,17 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
 
   // Refresh is the one read that is *always* a real one: it skips the painted
   // memory, sends `fresh=1` past the backend's cache, and re-walks every bucket.
+  /**
+   * Retry a stalled first read (issue #78). Back to the skeleton and re-run the
+   * load: not `fresh`, since there is no cache to bypass and no cooldown to
+   * respect when nothing was read. An identity stall restarts the wait (and its
+   * timeout); a token stall asks Clerk for a token again.
+   */
+  const retry = useCallback(() => {
+    setPhase("loading");
+    setReload((current) => ({ key: current.key + 1, fresh: false }));
+  }, []);
+
   const refresh = useCallback(
     () => setReload((current) => ({ key: current.key + 1, fresh: true })),
     [],
@@ -1136,6 +1177,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     );
   }
   if (phase === "error") return <SourceErrorState message={errorMessage} onRetry={refresh} />;
+  if (phase === "stalled") return <PortfolioStalledState reason={stallReason} onRetry={retry} />;
   if (phase === "loading" || !value) {
     // Never the bare centered line again: the shell stays shaped around a
     // skeleton while the first read is in flight (issue #78, phase 2).

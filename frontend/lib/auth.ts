@@ -53,12 +53,34 @@ export function setSessionTokenGetter(next: SessionTokenGetter | null): void {
  */
 export async function sessionToken(): Promise<string | null> {
   if (!AUTH_ENABLED || !getter) return null;
+  const mint = getter;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await getter();
+    // A Clerk that never answers must not hold every request hostage: past the
+    // timeout the request goes out unauthenticated and the caller decides.
+    return await Promise.race([
+      mint(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), SESSION_TOKEN_TIMEOUT_MS);
+      }),
+    ]);
   } catch {
     return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
+
+/** How long `sessionToken()` waits on Clerk's `getToken` before answering `null`. */
+export const SESSION_TOKEN_TIMEOUT_MS = 10_000;
+
+/**
+ * How long a consumer waits for Clerk to report `isLoaded` before giving up and
+ * offering a Retry (issue #78). Clerk normally answers in well under a second;
+ * past this its script most likely failed to load (blocked, offline, CDN
+ * outage), and an endless skeleton is the worst possible answer to that.
+ */
+export const IDENTITY_TIMEOUT_MS = 12_000;
 
 /**
  * What Clerk currently knows about the visitor, mirrored into plain modules.
