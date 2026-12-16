@@ -632,7 +632,12 @@ async def test_capture_users_defaults_to_the_single_local_user(
 # --------------------------------------------------------------------------- #
 # Retention and cascades
 # --------------------------------------------------------------------------- #
-async def test_prune_deletes_only_old_raw(db_session: AsyncSession) -> None:
+async def test_prune_deletes_only_old_raw(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Pin the clock to the fixture's capture night: against the real clock the
+    # "recent" PRIMARY_RUN capture is itself past the 90-day window.
+    monkeypatch.setattr(svc, "_now_utc", lambda: PRIMARY_RUN + timedelta(hours=1))
     await _capture(db_session, now=PRIMARY_RUN)
     await _capture(db_session, now=PRIMARY_RUN - timedelta(days=200))
 
@@ -646,8 +651,10 @@ async def test_prune_deletes_only_old_raw(db_session: AsyncSession) -> None:
     # Age the older day's raw payloads past the window.
     old_day = (await _days(db_session))[0]
     await db_session.execute(
-        text("UPDATE snapshot_raw SET captured_at = now() - interval '200 days' "
-             "WHERE snapshot_id = :sid").bindparams(sid=old_day.id)
+        text("UPDATE snapshot_raw SET captured_at = :old "
+             "WHERE snapshot_id = :sid").bindparams(
+            old=PRIMARY_RUN - timedelta(days=200), sid=old_day.id
+        )
     )
     await db_session.commit()
 
