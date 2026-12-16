@@ -167,6 +167,41 @@ export function draftToPayload(draft: TargetDraft): AllocationTargetInput[] {
     }));
 }
 
+/**
+ * The set-level rule the API enforces (422 otherwise): a non-empty set must
+ * add up to exactly 100%, because it describes the whole portfolio. An empty
+ * set clears the targets and is exempt. Compared in hundredths, the precision
+ * a target is stored at, so 33.33 + 33.33 + 33.34 is exactly 100.
+ */
+export function totalError(draft: TargetDraft): string | null {
+  const written = draft.filter((row) => row.target.trim() !== "");
+  if (!written.length) return null;
+  const total = targetTotal(draft);
+  if (Math.round(total * 100) === 10000) return null;
+  return `Targets must add up to 100% (they add up to ${Math.round(total * 100) / 100}%).`;
+}
+
+/** Plain words for why a bucket's reading is unknown. */
+export function unknownReason(reason: string | null): string | null {
+  switch (reason) {
+    case null:
+      return null;
+    case "partial_day":
+      return "the latest day could not read every bucket";
+    case "nothing_to_measure":
+      return "nothing to measure";
+    case "no_snapshot":
+      return "no snapshot yet";
+    default:
+      return reason;
+  }
+}
+
+/** Whether any targeted bucket has a drift figure at all. */
+export function hasMeasuredDrift(buckets: DriftBucket[]): boolean {
+  return buckets.some((bucket) => bucket.target_pct !== null && bucket.drift_pct !== null);
+}
+
 /** The sum of the targets being written, for the editor's running total. */
 export function targetTotal(draft: TargetDraft): number {
   return draft.reduce((sum, row) => {

@@ -29,7 +29,10 @@ import {
   draftRows,
   draftToPayload,
   driftBadge,
+  hasMeasuredDrift,
   targetTotal,
+  totalError,
+  unknownReason,
   validateDraft,
   type TargetDraft,
   type TargetDraftErrors,
@@ -87,7 +90,9 @@ function DriftRow({ bucket }: { bucket: DriftBucket }) {
         </div>
         <div className="adp-num mt-0.5 text-[11.5px] text-muted-foreground">
           {unknown
-            ? `current share unknown${bucket.partial_reason ? ` (${bucket.partial_reason})` : ""}`
+            ? `current share unknown${
+                bucket.partial_reason ? ` (${unknownReason(bucket.partial_reason)})` : ""
+              }`
             : `current ${share(bucket.current_pct)}`}{" "}
           · target {share(bucket.target_pct)} · band ±{pct(Number(bucket.band_pct), 1)}
         </div>
@@ -179,8 +184,13 @@ export function AllocationTargetsCard({
         <p className="mt-2 text-[11.5px] text-muted-foreground">
           The latest day could not read{" "}
           {drift.partial.map((row) => `${bucketLabel(row.asset_type)} (${row.reason})`).join(", ")}
-          . Their drift is unknown, never zero.
+          . A partial day inflates every other bucket&apos;s share, so it is never
+          compared.
         </p>
+      ) : null}
+
+      {drift?.as_of && drift.note ? (
+        <p className="mt-2 text-[11.5px] text-muted-foreground">{drift.note}</p>
       ) : null}
 
       {drift ? (
@@ -191,7 +201,9 @@ export function AllocationTargetsCard({
               : drift.note ?? "No captured day yet."}
           </span>
           <span className="adp-num">
-            {alerts === 0
+            {!hasMeasuredDrift(buckets)
+              ? "No drift to measure"
+              : alerts === 0
               ? "Every target within its band"
               : `${alerts} bucket${alerts === 1 ? "" : "s"} outside band`}
           </span>
@@ -223,6 +235,7 @@ export function TargetsEditorDialog({
 }) {
   const [draft, setDraft] = useState<TargetDraft>(rows);
   const [errors, setErrors] = useState<TargetDraftErrors>({});
+  const [sumError, setSumError] = useState<string | null>(null);
 
   const set = (bucketKey: string, field: "target" | "band") => (value: string) =>
     setDraft((current) =>
@@ -234,7 +247,9 @@ export function TargetsEditorDialog({
   const save = async () => {
     const found = validateDraft(draft);
     setErrors(found);
-    if (Object.keys(found).length) return;
+    const sum = Object.keys(found).length ? null : totalError(draft);
+    setSumError(sum);
+    if (Object.keys(found).length || sum) return;
     await onSave(draftToPayload(draft));
   };
 
@@ -328,6 +343,7 @@ export function TargetsEditorDialog({
           Targets total {pct(total, 0)}
           {total > 100 ? " — more than the whole portfolio, which cannot be right." : "."}
         </div>
+        {sumError ? <p className="text-[13px] text-[var(--adp-bad)]">{sumError}</p> : null}
 
         {failure ? <p className="text-[13px] text-[var(--adp-bad)]">{failure}</p> : null}
 

@@ -28,6 +28,7 @@ import {
   draftRows,
   draftToPayload,
   targetTotal,
+  totalError,
   validateDraft,
 } from "@/components/portfolio/allocationTargets";
 import type {
@@ -127,13 +128,46 @@ describe("AllocationTargetsCard", () => {
     expect(screen.queryByText("Outside band")).toBeNull();
     expect(screen.getByText(/current share unknown \(throttled\)/)).toBeTruthy();
     expect(screen.getByText(/Fixed deposits \(throttled\)/)).toBeTruthy();
-    expect(screen.getByText("Every target within its band")).toBeTruthy();
+    // Nothing measured is not "every target within its band".
+    expect(screen.getByText("No drift to measure")).toBeTruthy();
+    expect(screen.queryByText("Every target within its band")).toBeNull();
     // The attribution line is about alerts; there are none.
     expect(
       screen.queryByText(
         "Transfer vs market attribution arrives with flow-aware net worth.",
       ),
     ).toBeNull();
+  });
+
+  it("shows no drift, not minus the target, when there is nothing to measure", () => {
+    card({
+      drift: drift({
+        buckets: [
+          bucket({
+            current_pct: null,
+            drift_pct: null,
+            status: "unknown",
+            partial_reason: "nothing_to_measure",
+          }),
+        ],
+      }),
+    });
+    expect(screen.getByText(/current share unknown \(nothing to measure\)/)).toBeTruthy();
+    expect(screen.queryByText("-40.00%")).toBeNull();
+    expect(screen.queryByText("−40.00%")).toBeNull();
+    expect(screen.getByText("No drift to measure")).toBeTruthy();
+  });
+
+  it("names the complete day it fell back to when the latest was partial", () => {
+    card({
+      drift: drift({
+        as_of: "2026-11-30",
+        partial: [{ asset_type: "FD", reason: "throttled" }],
+        note: "The snapshot of 2026-12-01 could not read every bucket, so this compares the latest complete day, 2026-11-30.",
+      }),
+    });
+    expect(screen.getByText(/compares the latest complete day, 2026-11-30/)).toBeTruthy();
+    expect(screen.getByText("Compared with the snapshot of 2026-11-30")).toBeTruthy();
   });
 
   it("shows an honest empty state when no targets are set", () => {
@@ -183,7 +217,7 @@ describe("TargetsEditorDialog", () => {
     render(
       <TargetsEditorDialog
         rows={[
-          { bucketKey: "MF", target: "40", band: "3", currentPct: 50, status: "alert" },
+          { bucketKey: "MF", target: "100", band: "3", currentPct: 50, status: "alert" },
           { bucketKey: "FD", target: "0", band: "", currentPct: 10, status: "within" },
           { bucketKey: "SA", target: "", band: "", currentPct: 20, status: "no_target" },
         ]}
@@ -196,9 +230,28 @@ describe("TargetsEditorDialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save targets" }));
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1));
     expect(onSave).toHaveBeenCalledWith([
-      { bucket_key: "MF", target_pct: "40", band_pct: "3" },
+      { bucket_key: "MF", target_pct: "100", band_pct: "3" },
       { bucket_key: "FD", target_pct: "0", band_pct: null },
     ]);
+  });
+
+  it("refuses a set that does not add up to 100%", () => {
+    const onSave = vi.fn();
+    render(
+      <TargetsEditorDialog
+        rows={[
+          { bucketKey: "MF", target: "40", band: "", currentPct: 50, status: "alert" },
+          { bucketKey: "FD", target: "50", band: "", currentPct: 10, status: "within" },
+        ]}
+        busy={false}
+        failure={null}
+        onClose={vi.fn()}
+        onSave={onSave}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save targets" }));
+    expect(onSave).not.toHaveBeenCalled();
+    expect(screen.getByText(/Targets must add up to 100%/)).toBeTruthy();
   });
 
   it("shows the server's refusal instead of closing as if it saved", () => {
@@ -242,5 +295,20 @@ describe("allocationTargets helpers", () => {
     ]);
     expect(targetTotal(draft)).toBe(40);
     expect(validateDraft(draft)).toEqual({});
+    expect(totalError(draft)).toMatch(/add up to 100%/);
+    // Hundredths are exact: 33.33 + 33.33 + 33.34 is the whole portfolio.
+    expect(
+      totalError(
+        ["33.33", "33.33", "33.34"].map((target, i) => ({
+          bucketKey: String(i),
+          target,
+          band: "",
+          currentPct: null,
+          status: null,
+        })),
+      ),
+    ).toBeNull();
+    // An empty set clears the targets and is allowed.
+    expect(totalError([{ ...draft[1] }])).toBeNull();
   });
 });

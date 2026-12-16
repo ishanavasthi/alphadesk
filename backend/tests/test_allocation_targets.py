@@ -167,9 +167,11 @@ async def test_every_row_carries_the_unattributed_cause(
 # --------------------------------------------------------------------------- #
 # 3. Partial days
 # --------------------------------------------------------------------------- #
-async def test_partial_day_reports_a_failed_bucket_unknown_and_never_alerts(
+async def test_a_partial_day_is_never_compared_or_alerted_on(
     db_session: AsyncSession,
 ) -> None:
+    """FD throttled, so MF is 66.67% of what *was* readable. Every readable
+    share on that day is inflated, so none of it may raise an alert."""
     await _seed_user(db_session, USER_A)
     await _seed_day(
         db_session,
@@ -177,17 +179,40 @@ async def test_partial_day_reports_a_failed_bucket_unknown_and_never_alerts(
         {"MF": "100000", "SA": "50000"},
         buckets_failed=[{"asset_type": "FD", "reason": "throttled"}],
     )
-    # A naive 0% reading would make FD drift -30 and alert. It must not.
-    await _targets(db_session, USER_A, ("FD", "30", None), ("MF", "60", None))
+    await _targets(db_session, USER_A, ("FD", "30", None), ("MF", "40", None), ("SA", "30", None))
 
     report = await service.drift_report(db_session, USER_A)
-    fd = _row(report, "FD")
-    assert (fd.status, fd.current_pct, fd.drift_pct) == (service.UNKNOWN, None, None)
-    assert fd.partial_reason == "throttled"
-    # The buckets that did read still compare: MF is 66.67% against 60.
-    mf = _row(report, "MF")
-    assert (mf.status, mf.current_pct) == (service.ALERT, Decimal("66.67"))
+    assert report.as_of == DAY
+    assert {b.status for b in report.buckets} == {service.UNKNOWN}
+    assert all(b.drift_pct is None and b.current_pct is None for b in report.buckets)
+    assert {b.partial_reason for b in report.buckets} == {service.REASON_PARTIAL_DAY}
     assert report.partial == ({"asset_type": "FD", "reason": "throttled"},)
+
+
+async def test_a_partial_day_falls_back_to_the_latest_complete_day(
+    db_session: AsyncSession,
+) -> None:
+    await _seed_user(db_session, USER_A)
+    older = date(2026, 11, 28)
+    newer = date(2026, 11, 30)
+    await _seed_day(db_session, USER_A, {"MF": "10", "FD": "90"}, captured_on=older)
+    await _seed_day(db_session, USER_A, {"MF": "40", "FD": "60"}, captured_on=newer)
+    await _seed_day(
+        db_session,
+        USER_A,
+        {"MF": "40"},
+        buckets_failed=[{"asset_type": "FD", "reason": "throttled"}],
+    )
+    await _targets(db_session, USER_A, ("MF", "40", None), ("FD", "60", None))
+
+    report = await service.drift_report(db_session, USER_A)
+    assert report.as_of == newer
+    assert (_row(report, "MF").drift_pct, _row(report, "MF").status) == (
+        Decimal("0.00"),
+        service.WITHIN,
+    )
+    assert report.partial == ({"asset_type": "FD", "reason": "throttled"},)
+    assert report.note and newer.isoformat() in report.note
 
 
 async def test_a_complete_day_leaves_no_partial_marker(db_session: AsyncSession) -> None:
@@ -239,6 +264,107 @@ async def test_an_excluded_holding_leaves_the_share(db_session: AsyncSession) ->
     # FD is excluded, so the readable portfolio is the MF 60,000 alone.
     assert _row(report, "MF").current_pct == Decimal("100.00")
     assert "FD" not in {bucket.bucket_key for bucket in report.buckets}
+
+
+async def test_manual_holdings_join_their_buckets_on_the_compared_day(
+    db_session: AsyncSession,
+) -> None:
+    from services import manual_fd, manual_investment
+
+    await _seed_user(db_session, USER_A)
+    await _seed_day(db_session, USER_A, {"MF": "50000"})
+    await manual_fd.create_fd(
+        db_session,
+        USER_A,
+        label="FD",
+        principal=Decimal("30000"),
+        rate_pct=Decimal("7"),
+        compounding="quarterly",
+        start_date=DAY,
+        maturity_date=date(2027, 12, 1),
+    )
+    # Started after the compared day: it did not exist then.
+    await manual_fd.create_fd(
+        db_session,
+        USER_A,
+        label="Later FD",
+        principal=Decimal("99999"),
+        rate_pct=Decimal("7"),
+        compounding="quarterly",
+        start_date=date(2026, 12, 5),
+        maturity_date=date(2027, 12, 5),
+    )
+    await manual_investment.create_investment(
+        db_session,
+        USER_A,
+        kind="gold",
+        label="Gold",
+        invested_amount=None,
+        current_value=Decimal("20000"),
+        valued_on=date(2026, 11, 1),
+    )
+    await _targets(db_session, USER_A, ("MF", "50", None), ("FD", "30", None), ("UNKNOWN", "20", None))
+
+    report = await service.drift_report(db_session, USER_A)
+    # On its start day an FD is worth its principal.
+    assert _row(report, "FD").current_value == Decimal("30000.00")
+    assert _row(report, "UNKNOWN").current_value == Decimal("20000")
+    assert {b.status for b in report.buckets} == {service.WITHIN}
+    assert _row(report, "MF").current_pct == Decimal("50.00")
+
+
+async def test_a_failed_manual_read_costs_only_its_contribution(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services import manual_fd, manual_investment
+
+    await _seed_user(db_session, USER_A)
+    await _seed_day(db_session, USER_A, {"MF": "80000"})
+    await manual_investment.create_investment(
+        db_session,
+        USER_A,
+        kind="gold",
+        label="Gold",
+        invested_amount=None,
+        current_value=Decimal("20000"),
+        valued_on=date(2026, 11, 1),
+    )
+
+    async def _boom(*_a: object, **_k: object) -> list:
+        raise RuntimeError("manual FDs down")
+
+    monkeypatch.setattr(manual_fd, "list_fds", _boom)
+    report = await service.drift_report(db_session, USER_A)
+    assert _row(report, "MF").current_pct == Decimal("80.00")
+    assert _row(report, "UNKNOWN").current_pct == Decimal("20.00")
+
+
+async def test_nothing_to_measure_is_no_drift(db_session: AsyncSession) -> None:
+    """Every row excluded: no share exists, so no bucket is "−100 points"."""
+    from db.models import HoldingExclusion
+
+    await _seed_user(db_session, USER_A)
+    await _seed_day(db_session, USER_A, {"MF": "60000"})
+    db_session.add(
+        HoldingExclusion(
+            user_id=USER_A,
+            source="ind_money",
+            external_id="MF:X",
+            asset_type="MF",
+            created_at=utcnow(),
+        )
+    )
+    await db_session.commit()
+    await _targets(db_session, USER_A, ("MF", "100", None))
+
+    report = await service.drift_report(db_session, USER_A)
+    mf = _row(report, "MF")
+    assert (mf.status, mf.current_pct, mf.drift_pct, mf.partial_reason) == (
+        service.UNKNOWN,
+        None,
+        None,
+        service.REASON_NOTHING_TO_MEASURE,
+    )
 
 
 # --------------------------------------------------------------------------- #

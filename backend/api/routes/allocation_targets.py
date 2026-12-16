@@ -80,7 +80,8 @@ class TargetBody(BaseModel):
 
 
 class TargetsPut(BaseModel):
-    """The whole set. An empty list clears it -- that is a write, not an error."""
+    """The whole set, summing to exactly 100%. An empty list clears it -- that
+    is a write, not an error."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -95,6 +96,15 @@ class TargetsPut(BaseModel):
                 f"duplicate bucket target(s): {', '.join(duplicates)} -- "
                 "send each bucket once"
             )
+        # A set describes the whole portfolio, so it must add up to all of it.
+        # An empty set is the "clear my targets" write and is exempt.
+        if self.targets:
+            total = sum((target.target_pct for target in self.targets), Decimal(0))
+            if total != Decimal(100):
+                raise ValueError(
+                    f"targets add up to {total.normalize():f}%, not 100% -- "
+                    "adjust them so the whole portfolio is covered"
+                )
         return self
 
 
