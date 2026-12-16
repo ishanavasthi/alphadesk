@@ -938,6 +938,23 @@ async def history_points(
         .order_by(SnapshotDay.captured_on)
     )
     points = [HistoryPoint(captured_on=row[0], total_value=row[1]) for row in rows.all()]
+    return await adjusted_points(session, user_id, points, since)
+
+
+async def adjusted_points(
+    session: AsyncSession,
+    user_id: str,
+    points: list[HistoryPoint],
+    since: date,
+) -> list[HistoryPoint]:
+    """Captured totals as the dashboard reads them: excluded holdings off,
+    manual fixed deposits on, each valued for its own day.
+
+    The one place both overlays are applied to a captured total, so the
+    history line and the goal's corpus (``services.goals``) cannot disagree.
+    ``since`` must not be after the earliest point. Both overlays are additive:
+    a failed read leaves that overlay out, never the points.
+    """
     points = await _without_excluded(session, user_id, points, since)
 
     # Function-local on purpose: `services.manual_fd` imports `IST` from this
@@ -1491,6 +1508,7 @@ __all__ = [
     "MoverRow",
     "MoversReport",
     "UserOutcome",
+    "adjusted_points",
     "attributed_day",
     "capture_all",
     "capture_if_missing",

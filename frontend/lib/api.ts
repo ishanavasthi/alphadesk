@@ -765,6 +765,96 @@ export function getProjection(
 }
 
 // --------------------------------------------------------------------------- #
+// Goal (issue #58) — arithmetic toward a target, reusing the projection walk
+// --------------------------------------------------------------------------- #
+
+/**
+ * The latest complete captured total the goal is measured against — excluded
+ * holdings left out and manual FDs added, the same basis as the Projection
+ * card — plus every caveat the history carries. `value` is `null` when no
+ * complete snapshot exists — the card must say what is unknown rather than
+ * plan from an invented zero.
+ */
+export interface GoalCorpus {
+  value: string | null;
+  /** The IST day of the snapshot used. Never implied to be today. */
+  as_of: string | null;
+  source: "latest_complete_snapshot";
+  /** Captured days (not the span). */
+  history_days: number;
+  first_captured_on: string | null;
+  /** Captured days are fewer than the calendar span they sit in. */
+  has_gaps: boolean;
+  /** Days between the latest capture and today. */
+  age_days: number | null;
+  /** The latest day had buckets it could not read, so it was skipped. */
+  partial: boolean;
+  /** The skipped day's failed buckets. */
+  buckets_failed: Array<{ asset_type: string; reason: string }>;
+  skipped_partial_on: string | null;
+}
+
+/** `reached` means the corpus covers it; `unknown` means there is no corpus. */
+export type GoalStatus =
+  | "reached"
+  | "on_track"
+  | "short"
+  | "unreachable"
+  | "unknown";
+
+export interface GoalResponse {
+  currency: string;
+  /** Always `"arithmetic"`; never a model's guess at returns. */
+  basis: "arithmetic";
+  /** The mandatory framing sentence; surfaces render it verbatim. */
+  label: string;
+  /** `months`: whole months left before the target year ends — the walk's horizon. */
+  goal: { target_amount: string; target_year: number; years: number; months: number };
+  assumptions: {
+    cagr_pct: string;
+    monthly_contribution: string | null;
+    compounding: "monthly";
+    contribution_timing: "end_of_month";
+  };
+  corpus: GoalCorpus;
+  /** Smallest monthly contribution whose own projection reaches the target. */
+  required_monthly: string | null;
+  /** Corpus as a share of the target. */
+  progress_pct: string | null;
+  /** The stated contribution as a share of the required run-rate. */
+  run_rate_pct: string | null;
+  /** Where the same walk lands with the stated contribution. */
+  projected_value: string | null;
+  status: GoalStatus;
+  note: string | null;
+}
+
+export interface GoalInput {
+  target_amount: string;
+  target_year: number;
+  monthly_contribution?: string;
+  cagr_pct?: string;
+}
+
+/**
+ * POST /portfolio/goal — the plan for one stated goal, measured against the
+ * latest daily snapshot.
+ *
+ * Money goes over as strings for the same reason it comes back as strings: the
+ * backend computes in `Decimal`. The response is labelled arithmetic and the
+ * UI must keep that label visible.
+ */
+export function getGoal(
+  input: GoalInput,
+  signal?: AbortSignal,
+): Promise<GoalResponse> {
+  return portfolioFetch<GoalResponse>("/portfolio/goal", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+// --------------------------------------------------------------------------- #
 // Top movers (card B8)
 // --------------------------------------------------------------------------- #
 

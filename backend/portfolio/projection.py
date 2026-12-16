@@ -40,6 +40,8 @@ MONTHS_PER_YEAR = 12
 #: The assumptions are typed by a person, so the ranges are guards against a
 #: typo (a 900% CAGR, a 400-year horizon), not a view about markets.
 MAX_YEARS = 40
+#: :func:`value_after`'s ceiling: ``MAX_YEARS`` plus the rest of a started year.
+MAX_MONTHS = (MAX_YEARS + 1) * 12
 MIN_CAGR_PCT = Decimal("-99")
 MAX_CAGR_PCT = Decimal("100")
 #: Ceiling on the corpus and on the monthly contribution: ₹1 lakh crore, far
@@ -135,32 +137,15 @@ def project(
         raise ProjectionError(f"years must be between 1 and {MAX_YEARS}; got {years}")
 
     rate = monthly_rate(cagr_pct)
-    try:
-        return _walk(corpus, cagr_pct, monthly_contribution, years, rate)
-    except DecimalException as exc:
-        # Belt and braces behind the bounds above: an answer too large to
-        # carry at paise is a bad assumption, never a crash.
-        raise ProjectionError("the projected value is too large to compute") from exc
-
-
-def _walk(
-    corpus: Decimal,
-    cagr_pct: Decimal,
-    monthly_contribution: Decimal,
-    years: int,
-    rate: Decimal,
-) -> Projection:
     with localcontext() as ctx:
         ctx.prec = PRECISION
-        one = Decimal(1)
         contribution = monthly_contribution.quantize(MONEY)
         opening = corpus.quantize(MONEY)
-        value = opening
-        contributed = Decimal(0)
-        points = [ProjectionPoint(year=0, value=value, contributed=contributed, growth=Decimal(0))]
-        for month in range(1, years * MONTHS_PER_YEAR + 1):
-            value = (value * (one + rate) + contribution).quantize(MONEY)
-            contributed = (contributed + contribution).quantize(MONEY)
+        points = [
+            ProjectionPoint(year=0, value=opening, contributed=Decimal(0), growth=Decimal(0))
+        ]
+        steps = _walk(opening, contribution, years * MONTHS_PER_YEAR, rate)
+        for month, value, contributed in steps:
             if month % MONTHS_PER_YEAR == 0:
                 points.append(
                     ProjectionPoint(
@@ -181,11 +166,65 @@ def _walk(
     )
 
 
+def value_after(
+    corpus: Decimal,
+    cagr_pct: Decimal,
+    monthly_contribution: Decimal,
+    months: int,
+) -> Decimal:
+    """The same walk as :func:`project`, stopped after ``months`` months.
+
+    For callers whose horizon is not a whole number of years (a goal dated to
+    a year, asked mid-year). ``months == 0`` is the opening corpus. The bounds
+    are :func:`project`'s, with one extra year of months of slack so a goal
+    ``MAX_YEARS`` calendar years out can still be walked to its year end.
+    """
+    if not 0 <= corpus <= MAX_AMOUNT:
+        raise ProjectionError(f"corpus must be between 0 and {MAX_AMOUNT}; got {corpus}")
+    if not 0 <= monthly_contribution <= MAX_AMOUNT:
+        raise ProjectionError(
+            f"monthly_contribution must be between 0 and {MAX_AMOUNT}; "
+            f"got {monthly_contribution}"
+        )
+    if not 0 <= months <= MAX_MONTHS:
+        raise ProjectionError(f"months must be between 0 and {MAX_MONTHS}; got {months}")
+    rate = monthly_rate(cagr_pct)
+    with localcontext() as ctx:
+        ctx.prec = PRECISION
+        opening = corpus.quantize(MONEY)
+        contribution = monthly_contribution.quantize(MONEY)
+    steps = _walk(opening, contribution, months, rate)
+    return steps[-1][1] if steps else opening
+
+
+def _walk(
+    opening: Decimal, contribution: Decimal, months: int, rate: Decimal
+) -> list[tuple[int, Decimal, Decimal]]:
+    """``(month, value, contributed)`` after each month, at paise, end-of-month."""
+    steps: list[tuple[int, Decimal, Decimal]] = []
+    try:
+        with localcontext() as ctx:
+            ctx.prec = PRECISION
+            one = Decimal(1)
+            value = opening
+            contributed = Decimal(0)
+            for month in range(1, months + 1):
+                value = (value * (one + rate) + contribution).quantize(MONEY)
+                contributed = (contributed + contribution).quantize(MONEY)
+                steps.append((month, value, contributed))
+    except DecimalException as exc:
+        # Belt and braces behind the bounds: an answer too large to carry at
+        # paise is a bad assumption, never a crash.
+        raise ProjectionError("the projected value is too large to compute") from exc
+    return steps
+
+
 __all__ = [
     "CONTRIBUTION_TIMING",
     "LABEL",
     "MAX_AMOUNT",
     "MAX_CAGR_PCT",
+    "MAX_MONTHS",
     "MAX_YEARS",
     "MIN_CAGR_PCT",
     "Projection",
@@ -193,4 +232,5 @@ __all__ = [
     "ProjectionPoint",
     "monthly_rate",
     "project",
+    "value_after",
 ]
