@@ -41,11 +41,13 @@ from functools import wraps
 from typing import Callable, Optional, ParamSpec, TypeVar
 
 from portfolio.projection import (
+    MAX_AMOUNT,
     MAX_YEARS,
     MONEY,
+    MONTHS_PER_YEAR,
     PRECISION,
     monthly_rate,
-    project,
+    value_after,
 )
 
 #: The goal is answered against a corpus, and the answer is one of these.
@@ -79,7 +81,7 @@ BISECTION_STEPS = 60
 #: this per month is a typo (or an assumption so negative that the honest answer
 #: is "this does not close"), and the card says so rather than printing a
 #: meaningless number.
-SANITY_CAP = Decimal("1000000000000")
+SANITY_CAP = MAX_AMOUNT
 
 
 class GoalError(ValueError):
@@ -97,7 +99,10 @@ class GoalPlan:
 
     target: Decimal
     target_year: int
+    #: Calendar years to the target year, for display only.
     years: int
+    #: Whole months left to contribute in: the walk's actual horizon.
+    months: int
     cagr_pct: Decimal
     corpus: Decimal
     monthly_contribution: Optional[Decimal]
@@ -119,8 +124,9 @@ def goal_years(target_year: int, today: date) -> int:
 
     A past year is a typo, not a scenario; a horizon beyond the projection
     engine's own limit is refused here for the same reason it is refused there.
-    ``target_year == today.year`` is allowed and answers ``0``: the plan is then
-    honestly unreachable unless the corpus already covers it.
+    ``target_year == today.year`` is allowed and answers ``0``. This is the
+    display figure and the range check; the walk itself runs on
+    :func:`goal_months`.
     """
     if target_year < today.year:
         raise GoalError(
@@ -135,11 +141,25 @@ def goal_years(target_year: int, today: date) -> int:
     return years
 
 
+def goal_months(target_year: int, today: date) -> int:
+    """Whole months left to contribute in before the end of ``target_year``.
+
+    The goal is "by" the target year, so the deadline is its last day, and the
+    month already under way does not count (contributions land at month end,
+    and a part-month is not a full one). Counting months rather than calendar
+    years keeps the run-rate stable across the year: asked in January or in
+    December, a goal for next December needs the gap over 23 or 12 months, not
+    over "one year" both times. Validated exactly like :func:`goal_years`.
+    """
+    years = goal_years(target_year, today)
+    return years * MONTHS_PER_YEAR + (MONTHS_PER_YEAR - today.month)
+
+
 def _final_value(
-    corpus: Decimal, cagr_pct: Decimal, contribution: Decimal, years: int
+    corpus: Decimal, cagr_pct: Decimal, contribution: Decimal, months: int
 ) -> Decimal:
     """The engine's own answer for one set of assumptions."""
-    return project(corpus, cagr_pct, contribution, years).points[-1].value
+    return value_after(corpus, cagr_pct, contribution, months)
 
 
 _P = ParamSpec("_P")
@@ -177,7 +197,7 @@ def required_monthly(
     target: Decimal,
     corpus: Decimal,
     cagr_pct: Decimal,
-    years: int,
+    months: int,
 ) -> Optional[Decimal]:
     """The smallest monthly contribution whose projection reaches ``target``.
 
@@ -192,11 +212,11 @@ def required_monthly(
     """
     if target <= corpus:
         return Decimal("0.00").quantize(MONEY)
-    if years < 1:
+    if months < 1:
         return None
 
     def reaches(paise: int) -> bool:
-        return _final_value(corpus, cagr_pct, Decimal(paise) * MONEY, years) >= target
+        return _final_value(corpus, cagr_pct, Decimal(paise) * MONEY, months) >= target
 
     lo = 0
     hi = int(
@@ -235,8 +255,8 @@ def plan_goal(
     with no assumed return the run-rate is the plain gap divided over the months
     left, and nothing in the answer depends on a market view.
     """
-    if target < 0:
-        raise GoalError(f"target cannot be negative; got {target}")
+    if not 0 <= target <= MAX_AMOUNT:
+        raise GoalError(f"target must be between 0 and {MAX_AMOUNT}; got {target}")
     if corpus < 0:
         raise GoalError(f"corpus cannot be negative; got {corpus}")
     if monthly_contribution is not None and monthly_contribution < 0:
@@ -245,6 +265,7 @@ def plan_goal(
         )
 
     years = goal_years(target_year, today)
+    months = goal_months(target_year, today)
     # Validate the return assumption even when there is no month to walk: a
     # -100% scenario is refused identically with and without a horizon.
     monthly_rate(cagr_pct)
@@ -263,8 +284,8 @@ def plan_goal(
         required = Decimal("0.00").quantize(MONEY)
         projected = (
             corpus
-            if years < 1
-            else _final_value(corpus, cagr_pct, contribution or Decimal(0), years)
+            if months < 1
+            else _final_value(corpus, cagr_pct, contribution or Decimal(0), months)
         )
         run_rate = None
         status = STATUS_REACHED
@@ -273,7 +294,7 @@ def plan_goal(
             if target > 0
             else "A zero target needs no run-rate."
         )
-    elif years < 1:
+    elif months < 1:
         required = None
         projected = corpus
         run_rate = None
@@ -283,9 +304,9 @@ def plan_goal(
             "target can only be met by what you already hold."
         )
     else:
-        required = required_monthly(target, corpus, cagr_pct, years)
+        required = required_monthly(target, corpus, cagr_pct, months)
         projected = _final_value(
-            corpus, cagr_pct, contribution or Decimal(0), years
+            corpus, cagr_pct, contribution or Decimal(0), months
         )
         if required is None:
             run_rate = None
@@ -306,6 +327,7 @@ def plan_goal(
         target=target,
         target_year=target_year,
         years=years,
+        months=months,
         cagr_pct=cagr_pct,
         corpus=corpus,
         monthly_contribution=contribution,
@@ -330,6 +352,7 @@ __all__ = [
     "STATUS_SHORT",
     "STATUS_UNKNOWN",
     "STATUS_UNREACHABLE",
+    "goal_months",
     "goal_years",
     "plan_goal",
     "required_monthly",

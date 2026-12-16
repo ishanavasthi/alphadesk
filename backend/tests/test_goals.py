@@ -26,11 +26,12 @@ from portfolio.goals import (
     STATUS_SHORT,
     STATUS_UNREACHABLE,
     GoalError,
+    goal_months,
     goal_years,
     plan_goal,
     required_monthly,
 )
-from portfolio.projection import MAX_YEARS, project
+from portfolio.projection import MAX_AMOUNT, MAX_YEARS, project, value_after
 
 TODAY = date(2026, 12, 16)
 
@@ -41,7 +42,7 @@ def test_no_return_run_rate_is_the_plain_gap_over_the_months_left() -> None:
         target=Decimal("120000"),
         corpus=Decimal("0"),
         cagr_pct=Decimal("0"),
-        years=10,
+        months=120,
     ) == Decimal("1000.00")
 
 
@@ -54,21 +55,26 @@ def test_reported_run_rate_is_reproduced_by_the_engine_and_is_minimal() -> None:
         (Decimal("75000"), Decimal("25000"), Decimal("-5"), 3),
     ]
     for target, corpus, cagr, years in cases:
-        required = required_monthly(target, corpus, cagr, years)
+        months = years * 12
+        required = required_monthly(target, corpus, cagr, months)
         assert required is not None, (target, corpus, cagr, years)
         final = project(corpus, cagr, required, years).points[-1].value
         assert final >= target, (target, corpus, cagr, years, required, final)
         if required > 0:
             one_paise_less = project(corpus, cagr, required - Decimal("0.01"), years)
             assert one_paise_less.points[-1].value < target
+        # A part-year horizon walks the same engine, stopped early.
+        odd = required_monthly(target, corpus, cagr, months + 7)
+        assert odd is not None
+        assert value_after(corpus, cagr, odd, months + 7) >= target
 
 
 def test_an_assumed_return_can_only_lower_the_required_run_rate() -> None:
     flat = required_monthly(
-        Decimal("1000000"), Decimal("100000"), Decimal("0"), 15
+        Decimal("1000000"), Decimal("100000"), Decimal("0"), 180
     )
     grown = required_monthly(
-        Decimal("1000000"), Decimal("100000"), Decimal("12"), 15
+        Decimal("1000000"), Decimal("100000"), Decimal("12"), 180
     )
     assert flat is not None and grown is not None
     assert grown < flat
@@ -187,6 +193,9 @@ def test_a_horizon_beyond_the_engine_is_refused() -> None:
         {"monthly_contribution": Decimal("-1")},
         {"cagr_pct": Decimal("-100")},
         {"cagr_pct": Decimal("101")},
+        {"cagr_pct": Decimal("-99.5")},
+        {"target": MAX_AMOUNT + 1},
+        {"target": Decimal("1e40")},
     ],
 )
 def test_impossible_goals_are_refused(kwargs: dict) -> None:
@@ -198,6 +207,36 @@ def test_impossible_goals_are_refused(kwargs: dict) -> None:
     )
     with pytest.raises(ValueError):
         plan_goal(**{**base, **kwargs})
+
+
+def test_horizon_counts_months_to_the_end_of_the_target_year() -> None:
+    # Asked in January, next year's goal has 23 full months; in December, 12.
+    assert goal_months(2027, date(2026, 1, 10)) == 23
+    assert goal_months(2027, date(2026, 12, 16)) == 12
+    # The current year: the months after this one.
+    assert goal_months(2026, date(2026, 1, 10)) == 11
+    assert goal_months(2026, date(2026, 12, 16)) == 0
+
+
+def test_run_rate_does_not_double_across_the_calendar_year() -> None:
+    """The same goal asked in January and in December differs by the months, not 2x."""
+    kwargs = dict(target=Decimal("230000"), target_year=2027, corpus=Decimal("0"))
+    january = plan_goal(**kwargs, today=date(2026, 1, 10))
+    december = plan_goal(**kwargs, today=date(2026, 12, 16))
+    assert january.months == 23 and december.months == 12
+    assert january.required_monthly == Decimal("10000.00")
+    assert december.required_monthly == Decimal("19166.67")
+
+
+def test_current_year_goal_early_in_the_year_is_planned_over_its_months() -> None:
+    plan = plan_goal(
+        target=Decimal("110000"),
+        target_year=2026,
+        corpus=Decimal("0"),
+        today=date(2026, 1, 10),
+    )
+    assert plan.months == 11
+    assert plan.required_monthly == Decimal("10000.00")
 
 
 def test_label_says_arithmetic_not_forecast() -> None:

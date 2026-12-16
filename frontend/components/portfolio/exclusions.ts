@@ -47,6 +47,11 @@ const toPaise = (value: string | null | undefined): number | null => {
   return Number.isFinite(parsed) ? Math.round(parsed * 100) : null;
 };
 
+const toNumber = (value: string | null | undefined): number | null => {
+  const paise = toPaise(value);
+  return paise === null ? null : paise / 100;
+};
+
 const fromPaise = (paise: number): string => (paise / 100).toFixed(2);
 
 function bucketOf(assetType: string | null, raw: string | null): string | null {
@@ -60,6 +65,22 @@ function derivePnl(current: number | null, invested: number | null): [string | n
   if (current === null || invested === null || invested === 0) return [null, null];
   const pnl = current - invested;
   return [fromPaise(pnl), ((pnl / invested) * 100).toFixed(2)];
+}
+
+/**
+ * The dashboard's net worth: the summary with excluded holdings taken out,
+ * plus the reader's manual FDs — the headline figure, and the corpus the
+ * Projection card starts from. The Goal card's backend corpus is built the
+ * same way from the latest complete snapshot (`services/goals.py`), so the
+ * two cards start from the same kind of figure.
+ */
+export function adjustedNetWorth(
+  adjusted: ExclusionAdjustment,
+  manual: { total: number; count: number } | null,
+): number | null {
+  const base = toNumber(adjusted.summary.net_worth) ?? toNumber(adjusted.summary.current_value);
+  if (base === null) return null;
+  return manual && manual.count > 0 ? base + manual.total : base;
 }
 
 export function applyExclusions(

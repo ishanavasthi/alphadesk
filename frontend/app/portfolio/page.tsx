@@ -12,6 +12,7 @@ import { TopMovers } from "@/components/portfolio/TopMovers";
 import { usePortfolio } from "@/components/portfolio/PortfolioProvider";
 import { StalenessBanner } from "@/components/portfolio/StalenessBanner";
 import { StatCards } from "@/components/portfolio/StatCards";
+import { adjustedNetWorth } from "@/components/portfolio/exclusions";
 import { num, typeLabel } from "@/components/portfolio/format";
 import { Badge, Button, Card, CardHead, SurfaceFooter } from "@/components/ui/adp";
 import { RateLimitedNotice } from "@/components/portfolio/states";
@@ -110,15 +111,15 @@ export default function PortfolioOverviewPage() {
           its contributions are a flat monthly input until the flow series
           exists. */}
       <div className="mt-4">
-        <Projection
-          corpus={num(adjusted.summary.current_value) ?? num(adjusted.summary.net_worth)}
-        />
+        <Projection corpus={adjustedNetWorth(adjusted, manual)} />
       </div>
 
       {/* The same walk pointed at a target and a year instead of a horizon:
           the projection says what the assumptions produce, this says what a
-          goal needs. Its corpus is the latest snapshot total, dated on the
-          card, and it says `unknown` rather than planning from nothing. */}
+          goal needs. Its corpus is the latest complete snapshot total on the
+          same basis as the projection's (exclusions off, manual FDs on),
+          dated on the card, and it says `unknown` rather than planning from
+          nothing. */}
       <div className="mt-4">
         <Goal />
       </div>

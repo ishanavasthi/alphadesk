@@ -26,14 +26,16 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from api.main import app
-from db.models import SnapshotDay, utcnow
+from db.models import SnapshotDay, SnapshotHolding, utcnow
 from portfolio.goals import (
     LABEL,
     STATUS_REACHED,
     STATUS_SHORT,
     STATUS_UNKNOWN,
+    goal_months,
     required_monthly,
 )
+from services import exclusions, manual_fd
 from services import goals as goal_svc
 from services import snapshots as svc
 from services.manual_fd import today_ist
@@ -108,25 +110,98 @@ async def test_latest_snapshot_is_the_corpus_and_its_date_is_carried(
     assert "not filled in" in (reading.note or "")
 
 
-async def test_a_partial_latest_day_is_flagged_not_hidden(
+async def test_a_partial_latest_day_is_skipped_for_the_latest_complete_one(
     db_session: AsyncSession,
 ) -> None:
+    await _day(db_session, DAY_OLD, total="900")
     await _day(
         db_session,
         DAY_LATEST,
-        total="1000",
+        total="600",
         buckets_failed=[{"asset_type": "MF", "reason": "throttled"}],
     )
     await db_session.commit()
 
     reading = await goal_svc.latest_corpus(db_session, USER, today=TODAY)
-    # The total is the source's own headline figure, so it is still the corpus…
-    assert reading.value == Decimal("1000.00")
-    # …but the day is named partial, with exactly the buckets that failed.
+    # The partial day's total is understated, so the corpus is the complete day's…
+    assert reading.value == Decimal("900.00")
+    assert reading.as_of == DAY_OLD
+    # …and the skip is named, with exactly the buckets that failed.
     assert reading.partial is True
+    assert reading.skipped_partial_on == DAY_LATEST
     assert reading.buckets_failed == ({"asset_type": "MF", "reason": "throttled"},)
     assert "partial" in (reading.note or "")
     assert "MF" in (reading.note or "")
+    assert "latest complete day" in (reading.note or "")
+
+
+async def test_only_partial_days_means_no_corpus(db_session: AsyncSession) -> None:
+    await _day(
+        db_session,
+        DAY_LATEST,
+        total="600",
+        buckets_failed=[{"asset_type": "MF", "reason": "throttled"}],
+    )
+    await db_session.commit()
+
+    reading = await goal_svc.latest_corpus(db_session, USER, today=TODAY)
+    assert reading.value is None
+    assert reading.partial is True
+    assert reading.history_days == 1
+    assert "No captured day is complete" in (reading.note or "")
+    report = await goal_svc.goal_report(
+        db_session, USER, target=Decimal("10000"), target_year=2036, today=TODAY
+    )
+    assert report.status == STATUS_UNKNOWN
+    assert report.plan is None
+
+
+async def test_corpus_is_adjusted_like_the_dashboard(db_session: AsyncSession) -> None:
+    """Excluded holdings off, manual FDs on: the figure the projection card starts from.
+
+    The same overlays `history_points` draws the net-worth line with, so the
+    goal's corpus equals the history line's last complete point.
+    """
+    day_id = await _day(db_session, DAY_LATEST, total="100000")
+    db_session.add(
+        SnapshotHolding(
+            snapshot_id=day_id,
+            source="ind_money",
+            external_id="EQUITY:INFY",
+            asset_type="EQUITY",
+            current_value=Decimal("30000"),
+        )
+    )
+    await db_session.commit()
+    await exclusions.exclude(
+        db_session,
+        USER,
+        source="ind_money",
+        external_id="EQUITY:INFY",
+        asset_type="EQUITY",
+    )
+    fd = await manual_fd.create_fd(
+        db_session,
+        USER,
+        label="Bank FD",
+        principal=Decimal("50000"),
+        rate_pct=Decimal("7"),
+        compounding="quarterly",
+        start_date=date(2026, 1, 1),
+        maturity_date=date(2028, 1, 1),
+    )
+    fd_value = manual_fd.value_row(fd, DAY_LATEST).current_value
+
+    reading = await goal_svc.latest_corpus(db_session, USER, today=TODAY)
+    assert reading.value == Decimal("100000") - Decimal("30000") + fd_value
+
+    history = await svc.history_points(
+        db_session,
+        USER,
+        days=90,
+        now=datetime(TODAY.year, TODAY.month, TODAY.day, 12, tzinfo=timezone.utc),
+    )
+    assert history[-1].total_value == reading.value
 
 
 async def test_a_stale_corpus_is_labelled_with_its_age(db_session: AsyncSession) -> None:
@@ -169,7 +244,7 @@ async def test_the_plan_is_measured_against_the_latest_total(
     # The engine's own answer for the latest corpus, not the older day's.
     assert report.plan.corpus == Decimal("1000.00")
     assert report.plan.required_monthly == required_monthly(
-        Decimal("10000"), Decimal("1000"), Decimal("0"), 10
+        Decimal("10000"), Decimal("1000"), Decimal("0"), goal_months(TODAY.year + 10, TODAY)
     )
     assert report.status == report.plan.status
 
@@ -241,10 +316,12 @@ async def test_goal_returns_the_contract_shape(
         "target_amount": "1000000",
         "target_year": today_ist().year + 10,
         "years": 10,
+        "months": goal_months(today_ist().year + 10, today_ist()),
     }
     assert body["corpus"]["value"] == "1000.00"
     assert body["corpus"]["as_of"] == DAY_LATEST.isoformat()
-    assert body["corpus"]["source"] == "latest_snapshot"
+    assert body["corpus"]["source"] == "latest_complete_snapshot"
+    assert body["corpus"]["skipped_partial_on"] is None
     assert body["corpus"]["partial"] is False
     assert body["corpus"]["buckets_failed"] == []
     assert isinstance(body["required_monthly"], str)
@@ -304,6 +381,22 @@ async def test_goal_without_a_database_is_200_with_a_note(
     assert "No database" in body["note"]
 
 
+async def test_largest_target_still_answers(
+    api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, maker = api
+    async with maker() as session:
+        await _day(session, DAY_LATEST, user_id="local", total="1000")
+        await session.commit()
+    monkeypatch.setenv("ALPHADESK_SINGLE_TENANT", "1")
+    response = await client.post(
+        "/portfolio/goal",
+        json=_body(target_amount="1000000000000", target_year=today_ist().year + 1),
+    )
+    assert response.status_code == 200
+    assert response.json()["required_monthly"] is not None
+
+
 async def test_goal_in_a_past_year_is_422(
     api: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -322,6 +415,12 @@ async def test_goal_in_a_past_year_is_422(
         {"target_amount": "-1"},
         {"monthly_contribution": "-1"},
         {"cagr_pct": "-100"},
+        # The schema's floor is the arithmetic's, so this is a 422, not a 500.
+        {"cagr_pct": "-99.5"},
+        # A huge target or contribution is bounded, not an overflow.
+        {"target_amount": "1e30"},
+        {"target_amount": "1000000000000.01"},
+        {"monthly_contribution": "1e30"},
         {"target_year": "not-a-year"},
         {"target": "1000"},  # extra="forbid": a typo is a 422, not a silent default
     ],

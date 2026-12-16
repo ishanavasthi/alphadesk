@@ -24,9 +24,15 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.routes.portfolio import _num, portfolio_identity
-from portfolio.goals import LABEL, STATUS_UNKNOWN, GoalError, goal_years
+from portfolio.goals import LABEL, STATUS_UNKNOWN, GoalError, goal_months, goal_years
 from portfolio.models import CURRENCY
-from portfolio.projection import CONTRIBUTION_TIMING, ProjectionError
+from portfolio.projection import (
+    CONTRIBUTION_TIMING,
+    MAX_AMOUNT,
+    MAX_CAGR_PCT,
+    MIN_CAGR_PCT,
+    ProjectionError,
+)
 from services.goals import CorpusReading, goal_report
 from services.manual_fd import today_ist
 from services.snapshots import optional_session
@@ -51,21 +57,21 @@ class GoalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     #: What the goal is for, in INR. Zero is allowed and answers plainly.
-    target_amount: Decimal = Field(ge=0)
+    target_amount: Decimal = Field(ge=0, le=MAX_AMOUNT)
     target_year: int = Field(ge=1970, le=9999)
     #: Optional: without it the plan is still computed, but the share of the
     #: run-rate it covers cannot be stated.
-    monthly_contribution: Optional[Decimal] = Field(default=None, ge=0)
+    monthly_contribution: Optional[Decimal] = Field(default=None, ge=0, le=MAX_AMOUNT)
     #: The assumed annual return, as a percent. Defaults to **zero** — no
     #: assumption at all unless the caller states one.
-    cagr_pct: Decimal = Field(default=Decimal(0), gt=-100, le=100)
+    cagr_pct: Decimal = Field(default=Decimal(0), gt=MIN_CAGR_PCT, le=MAX_CAGR_PCT)
 
 
 def _corpus_json(reading: CorpusReading) -> dict[str, Any]:
     return {
         "value": _num(reading.value),
         "as_of": None if reading.as_of is None else reading.as_of.isoformat(),
-        "source": "latest_snapshot",
+        "source": "latest_complete_snapshot",
         "history_days": reading.history_days,
         "first_captured_on": (
             None
@@ -76,6 +82,11 @@ def _corpus_json(reading: CorpusReading) -> dict[str, Any]:
         "age_days": reading.age_days,
         "partial": reading.partial,
         "buckets_failed": [dict(failure) for failure in reading.buckets_failed],
+        "skipped_partial_on": (
+            None
+            if reading.skipped_partial_on is None
+            else reading.skipped_partial_on.isoformat()
+        ),
     }
 
 
@@ -105,6 +116,7 @@ async def goal(
     today = today_ist()
     try:
         years = goal_years(body.target_year, today)
+        months = goal_months(body.target_year, today)
     except GoalError as exc:
         raise _invalid_goal(str(exc)) from exc
 
@@ -117,6 +129,8 @@ async def goal(
             "target_amount": _num(body.target_amount),
             "target_year": body.target_year,
             "years": years,
+            # The walk's horizon: whole months left before the target year ends.
+            "months": months,
         },
         "assumptions": {
             "cagr_pct": _num(body.cagr_pct),
@@ -139,6 +153,7 @@ async def goal(
                     age_days=None,
                     partial=False,
                     buckets_failed=(),
+                    skipped_partial_on=None,
                     note=None,
                 )
             ),

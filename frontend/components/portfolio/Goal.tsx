@@ -13,7 +13,8 @@ import { useAmountsHidden } from "./privacy";
  *
  * The card is arithmetic, not advice: the run-rate comes from the backend's
  * projection walk over the reader's stated target, year and contribution, and
- * the corpus is the latest captured snapshot total. Nothing here predicts a
+ * the corpus is the latest complete snapshot total on the Projection card's
+ * basis (excluded holdings off, manual FDs on). Nothing here predicts a
  * return, ranks an instrument, or fills a missing history day.
  *
  * Three honesty rules shape the render:
@@ -97,6 +98,7 @@ export function Goal() {
   const progress = data ? num(data.progress_pct) : null;
   const runRate = data ? num(data.run_rate_pct) : null;
   const projected = data ? num(data.projected_value) : null;
+  const assumedGrowth = data ? num(data.assumptions.cagr_pct) ?? 0 : 0;
 
   return (
     <Card>
@@ -185,7 +187,7 @@ export function Goal() {
           <div className="mb-2 flex flex-wrap items-center gap-2">
             <Badge variant={STATUS_BADGE[data.status]}>{STATUS_LABEL[data.status]}</Badge>
             {data.corpus.partial ? (
-              <Badge variant="warn">Latest snapshot partial</Badge>
+              <Badge variant="warn">Latest snapshot partial · skipped</Badge>
             ) : null}
             {data.corpus.as_of ? (
               <span className="text-xs text-[var(--adp-faint)]">
@@ -208,6 +210,12 @@ export function Goal() {
                 <span className="text-xs text-muted-foreground">
                   to reach {inr(targetValue)} by {data.goal.target_year}
                 </span>
+              </div>
+
+              <div className="mt-1 text-xs text-muted-foreground">
+                {assumedGrowth === 0
+                  ? `Assumes 0% growth: the gap to the target spread evenly over the ${data.goal.months} months left.`
+                  : `Assumes ${data.assumptions.cagr_pct}% growth a year over the ${data.goal.months} months left.`}
               </div>
 
               <div className="mt-1 flex flex-wrap gap-x-2 text-xs text-[var(--adp-faint)]">
@@ -261,7 +269,8 @@ export function Goal() {
           ) : null}
           <div className="mt-1.5 text-[11.5px] leading-relaxed text-[var(--adp-faint)]">
             {data.label} No return is assumed unless one is stated, and the corpus
-            is the latest daily snapshot, not a live price.
+            is the latest complete daily snapshot (excluded holdings left out,
+            manual FDs added), not a live price.
           </div>
         </>
       )}

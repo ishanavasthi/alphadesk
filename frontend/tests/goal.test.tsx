@@ -29,7 +29,7 @@ function payload(overrides: Partial<GoalResponse> = {}): GoalResponse {
     basis: "arithmetic",
     label:
       "Goal arithmetic on the assumptions you chose — not a forecast of returns, and not investment advice.",
-    goal: { target_amount: "20000000", target_year: 2050, years: 24 },
+    goal: { target_amount: "20000000", target_year: 2050, years: 24, months: 288 },
     assumptions: {
       cagr_pct: "0",
       monthly_contribution: "10000.00",
@@ -39,13 +39,14 @@ function payload(overrides: Partial<GoalResponse> = {}): GoalResponse {
     corpus: {
       value: "1234567.00",
       as_of: "2026-12-10",
-      source: "latest_snapshot",
+      source: "latest_complete_snapshot",
       history_days: 30,
       first_captured_on: "2026-11-10",
       has_gaps: false,
       age_days: 6,
       partial: false,
       buckets_failed: [],
+      skipped_partial_on: null,
     },
     required_monthly: "65147.22",
     progress_pct: "6.2",
@@ -125,13 +126,14 @@ describe("Goal", () => {
         corpus: {
           value: null,
           as_of: null,
-          source: "latest_snapshot",
+          source: "latest_complete_snapshot",
           history_days: 0,
           first_captured_on: null,
           has_gaps: false,
           age_days: null,
           partial: false,
           buckets_failed: [],
+          skipped_partial_on: null,
         },
         required_monthly: null,
         progress_pct: null,
@@ -176,6 +178,7 @@ describe("Goal", () => {
           ...payload().corpus,
           partial: true,
           buckets_failed: [{ asset_type: "MF", reason: "throttled" }],
+          skipped_partial_on: "2026-12-11",
         },
       }),
     );
@@ -184,7 +187,31 @@ describe("Goal", () => {
       target: { value: "20000000" },
     });
 
-    expect(await screen.findByText("Latest snapshot partial")).toBeTruthy();
+    expect(await screen.findByText("Latest snapshot partial · skipped")).toBeTruthy();
+  });
+
+  it("says out loud that no growth is assumed, and over how many months", async () => {
+    render(<Goal />);
+    fireEvent.change(screen.getByLabelText("Target amount"), {
+      target: { value: "20000000" },
+    });
+
+    expect(
+      await screen.findByText(/Assumes 0% growth: .* over the 288 months left/),
+    ).toBeTruthy();
+  });
+
+  it("names a stated growth assumption instead of the zero default", async () => {
+    mocked.mockResolvedValue(
+      payload({ assumptions: { ...payload().assumptions, cagr_pct: "8" } }),
+    );
+    render(<Goal />);
+    fireEvent.change(screen.getByLabelText("Target amount"), {
+      target: { value: "20000000" },
+    });
+
+    expect(await screen.findByText(/Assumes 8% growth a year/)).toBeTruthy();
+    expect(screen.queryByText(/Assumes 0% growth/)).toBeNull();
   });
 
   it("renders the API's failure instead of a made-up plan", async () => {

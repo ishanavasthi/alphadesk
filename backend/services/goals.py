@@ -5,18 +5,20 @@ captured total. Everything else in the answer is arithmetic on the reader's own
 statement (``portfolio/goals.py``). So this module is deliberately small, and
 its whole job is to read that one number **honestly**:
 
-- the latest day wins, whatever its date, and the response always carries that
-  date — a stale corpus is labelled stale, never quietly treated as today's;
+- the latest **complete** day wins, whatever its date, and the response always
+  carries that date — a stale corpus is labelled stale, never quietly treated
+  as today's;
 - a day captured with unreadable buckets (``snapshot_days.buckets_failed``) is
-  still used (the total is the source's own headline figure) but is flagged
-  partial, because the total may be understated;
+  skipped, because its total is understated by what could not be read; the
+  skip is named in ``note``;
 - gaps are counted, not filled. Nothing here interpolates or infers a growth
   rate from history: the source is point-in-time and a missing day is simply
   unknown.
 
-No source call is made and no holding is re-valued. The exclusions and manual
-deposits overlays other read paths apply are deliberately not applied here:
-this is the captured total as captured, one figure with one date.
+No source call is made and no holding is re-valued. The captured total gets
+the same two overlays the history line applies (excluded holdings off, manual
+fixed deposits on, each valued for that day), so the goal starts from the same
+figure the dashboard's other cards do.
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import SnapshotDay
+from services.snapshots import HistoryPoint, adjusted_points
 from portfolio.goals import (
     STATUS_UNKNOWN,
     GoalPlan,
@@ -49,9 +52,12 @@ class CorpusReading:
     has_gaps: bool
     #: Days between the latest capture and today. ``None`` with no history.
     age_days: Optional[int]
-    #: The latest day had buckets it could not read.
+    #: The latest captured day had buckets it could not read, so it was
+    #: skipped and the corpus is from the latest complete day (``as_of``).
     partial: bool
+    #: The skipped day's failed buckets; empty when nothing was skipped.
     buckets_failed: tuple[dict[str, Any], ...]
+    skipped_partial_on: Optional[date]
     note: Optional[str]
 
 
@@ -65,10 +71,35 @@ class GoalReport:
     note: Optional[str]
 
 
+def _no_corpus(note: str, **known: Any) -> CorpusReading:
+    fields: dict[str, Any] = dict(
+        value=None,
+        as_of=None,
+        history_days=0,
+        first_captured_on=None,
+        has_gaps=False,
+        age_days=None,
+        partial=False,
+        buckets_failed=(),
+        skipped_partial_on=None,
+        note=note,
+    )
+    fields.update(known)
+    return CorpusReading(**fields)
+
+
 async def latest_corpus(
     session: AsyncSession, user_id: str, *, today: date
 ) -> CorpusReading:
-    """The user's latest snapshot total, with its date and its caveats."""
+    """The user's latest complete snapshot total, adjusted like the dashboard's.
+
+    "Complete" means no failed buckets: a partial day's total is understated by
+    whatever could not be read, so it is never the starting point. The total
+    then gets the same overlays the history line and the headline apply
+    (``services.snapshots.adjusted_points``): excluded holdings off, manual
+    fixed deposits on — so the goal and the projection card start from the same
+    kind of figure.
+    """
     latest = (
         await session.execute(
             select(SnapshotDay)
@@ -78,19 +109,9 @@ async def latest_corpus(
         )
     ).scalar_one_or_none()
     if latest is None:
-        return CorpusReading(
-            value=None,
-            as_of=None,
-            history_days=0,
-            first_captured_on=None,
-            has_gaps=False,
-            age_days=None,
-            partial=False,
-            buckets_failed=(),
-            note=(
-                "No daily snapshot has been captured yet, so there is no corpus "
-                "to measure the goal against. The first snapshot starts it."
-            ),
+        return _no_corpus(
+            "No daily snapshot has been captured yet, so there is no corpus "
+            "to measure the goal against. The first snapshot starts it."
         )
 
     history_days = int(
@@ -112,11 +133,53 @@ async def latest_corpus(
         else history_days
     )
     has_gaps = history_days < span_days
-    age_days = max(0, (today - latest.captured_on).days)
-    buckets_failed = tuple(latest.buckets_failed or [])
-    partial = bool(buckets_failed)
+
+    skipped = latest if latest.buckets_failed else None
+    buckets_failed = tuple(skipped.buckets_failed or []) if skipped else ()
+    complete = (
+        latest
+        if skipped is None
+        else (
+            await session.execute(
+                select(SnapshotDay)
+                .where(
+                    SnapshotDay.user_id == user_id,
+                    SnapshotDay.buckets_failed.is_(None),
+                )
+                .order_by(SnapshotDay.captured_on.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+    )
 
     notes: list[str] = []
+    if skipped is not None:
+        names = ", ".join(str(f.get("asset_type")) for f in buckets_failed)
+        notes.append(
+            f"The latest snapshot ({skipped.captured_on.isoformat()}) is partial: "
+            f"{len(buckets_failed)} bucket(s) could not be read that day ({names}), "
+            "so its total would understate the corpus and it is skipped."
+        )
+    if complete is None:
+        notes.append(
+            "No captured day is complete, so there is no corpus to measure the "
+            "goal against yet."
+        )
+        return _no_corpus(
+            " ".join(notes),
+            history_days=history_days,
+            first_captured_on=first_captured_on,
+            has_gaps=has_gaps,
+            partial=True,
+            buckets_failed=buckets_failed,
+            skipped_partial_on=skipped.captured_on if skipped else None,
+        )
+
+    if skipped is not None:
+        notes.append(
+            f"The corpus is from {complete.captured_on.isoformat()}, the latest "
+            "complete day."
+        )
     if history_days == 1:
         notes.append(
             "Only one day has been captured so far, so the corpus is a single "
@@ -128,27 +191,30 @@ async def latest_corpus(
             f"{span_days}-day span, so the days in between are unknown and are "
             "not filled in."
         )
-    if partial:
-        names = ", ".join(str(f.get("asset_type")) for f in buckets_failed)
-        notes.append(
-            f"The latest snapshot is partial: {len(buckets_failed)} bucket(s) "
-            f"could not be read that day ({names}), so its total may be understated."
-        )
+    age_days = max(0, (today - complete.captured_on).days)
     if age_days > 1:
         notes.append(
-            f"The latest snapshot is {age_days} days old; the corpus may have "
-            "moved since."
+            f"The latest complete snapshot is {age_days} days old; the corpus may "
+            "have moved since."
         )
 
+    (point,) = await adjusted_points(
+        session,
+        user_id,
+        [HistoryPoint(captured_on=complete.captured_on, total_value=complete.total_value)],
+        complete.captured_on,
+    )
+
     return CorpusReading(
-        value=latest.total_value,
-        as_of=latest.captured_on,
+        value=point.total_value,
+        as_of=complete.captured_on,
         history_days=history_days,
         first_captured_on=first_captured_on,
         has_gaps=has_gaps,
         age_days=age_days,
-        partial=partial,
+        partial=skipped is not None,
         buckets_failed=buckets_failed,
+        skipped_partial_on=skipped.captured_on if skipped else None,
         note=" ".join(notes) or None,
     )
 
