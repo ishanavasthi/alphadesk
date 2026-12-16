@@ -19,6 +19,7 @@ on via env (LANGCHAIN_TRACING_V2); it is never disabled here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import json
 import os
@@ -83,7 +84,18 @@ AUTH_REDIRECT_URI = os.environ.get(
     "IND_MONEY_AUTH_REDIRECT", "http://127.0.0.1:8000/auth/callback"
 )
 
-app = FastAPI(title="AlphaDesk", version="0.1.0")
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    # Pooled IND Money MCP sessions (`tools/mcp_sessions.py`) each hold an open
+    # connection and a server-side session. Close them on shutdown so a redeploy
+    # ends them with a DELETE rather than leaving them to the server's timeout.
+    from tools.mcp_sessions import aclose_all
+
+    await aclose_all()
+
+
+app = FastAPI(title="AlphaDesk", version="0.1.0", lifespan=_lifespan)
 
 # CORS origins. Local dev (localhost / 127.0.0.1 any port) is always allowed.
 # In production set CORS_ALLOW_ORIGINS to the deployed frontend origin(s),
@@ -129,6 +141,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Every dashboard read carries `Authorization`, so each distinct URL costs a
+    # preflight — a full India<->us-east-1 round trip (~230 ms) before the real
+    # request. The default lets the browser reuse that answer for 10 minutes;
+    # 2 h is Chromium's ceiling (Firefox allows 24 h). The real responses still
+    # carry their own CORS headers, which the browser checks every time.
+    max_age=7200,
 )
 
 # Read-only portfolio routes for the D1 dashboard (card D1). Every route is

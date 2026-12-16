@@ -74,11 +74,25 @@ def _client(connector: PortfolioConnector) -> Iterator[TestClient]:
         app.dependency_overrides.pop(connector_for_request, None)
 
 
+class _SlowCounting(_Counting):
+    """The rewrite's source read takes a moment, as a real one does.
+
+    Without it the background rewrite (an instant stub read plus two cache
+    statements) could land before the test's second request, making "still
+    stale" a coin toss (it failed ~1 in 10 runs on main) rather than a check
+    of single-flight.
+    """
+
+    async def fetch_snapshot(self, user_id: str):
+        await asyncio.sleep(0.5)
+        return await super().fetch_snapshot(user_id)
+
+
 async def test_stale_served_now_revalidated_once(
     db_env, quiet_capture
 ) -> None:
     await _seed_stale(db_env, timedelta(hours=1))
-    connector = _Counting()
+    connector = _SlowCounting()
     for client in _client(connector):
         first = client.get("/portfolio/summary").json()
         assert first["net_worth"] == "1.00"  # stale, served instantly

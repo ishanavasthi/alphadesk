@@ -26,7 +26,10 @@ shape the code:
 from __future__ import annotations
 
 import asyncio
+import copy
+import json
 import logging
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any, Awaitable, Callable, ClassVar, Optional
@@ -58,7 +61,7 @@ from portfolio.models import (
     to_decimal,
 )
 
-from .base import LOCAL_USER_ID, PortfolioConnector
+from .base import LOCAL_USER_ID, PortfolioConnector, fresh_reads_requested
 
 Transport = Callable[[str, Optional[dict]], Awaitable[Any]]
 
@@ -186,6 +189,24 @@ _SIP_STATUS_KEYS = ("status", "sip_status")
 _SIP_NEXT_KEYS = ("next_execution_date", "next_installment_date", "next_date")
 _SIP_ID_KEYS = ("sip_id", "id", "fund_id", "investment_code", "ind_key")
 
+#: How long a successful read is shared with other callers for the same user.
+#:
+#: One cold dashboard open asked the source the same questions up to three
+#: times within seconds — the summary/holdings routes, the AI overview's own
+#: gather, and the opportunistic snapshot capture each re-read the snapshot and
+#: every bucket — which on a 6-bucket portfolio is 18+ `networth_holdings`
+#: calls against a 15/min per-tool limit. Sharing a reading for this long
+#: collapses those into one call per question, and identical reads already in
+#: flight are joined rather than repeated. A shared reading keeps the `as_of` of
+#: the moment it was actually read, so nothing claims to be fresher than it is;
+#: a deliberate re-read (`fresh_reads()`) always goes to the source; errors and
+#: throttle bodies are never shared after the fact.
+SHARED_READ_SECONDS = 30.0
+
+#: The reads that are shared. Allocation drill-downs are user-driven, one at a
+#: time, and already cached per IST day by the route.
+_SHARED_TOOLS = frozenset({_TOOL_SNAPSHOT, _TOOL_HOLDINGS, _TOOL_MF_SIPS, _TOOL_STOCK_SIPS})
+
 #: Floor for a retry the source did not quantify. The global-tier envelope is
 #: UNVERIFIED, so `retry_after_seconds` being absent is plausible — and retrying
 #: instantly against a server that just throttled us only deepens the breach.
@@ -210,7 +231,9 @@ def _default_transport(auth: Any) -> Transport:
 
     async def call(tool_name: str, arguments: Optional[dict]) -> Any:
         token = await auth.get_token()
-        return await _call_mcp_tool(tool_name, arguments, token=token)
+        return await _call_mcp_tool(
+            tool_name, arguments, token=token, owner=getattr(auth, "user_id", None)
+        )
 
     return call
 
@@ -259,6 +282,11 @@ class IndMoneyConnector(PortfolioConnector):
         self._max_retry_wait = float(max_retry_wait_seconds)
         self._expiring_within = float(expiring_within_seconds)
         self._revoked = False
+        #: (tool, args) -> (monotonic read time, payload, as_of). Successes only.
+        self._shared: dict[str, tuple[float, dict, datetime]] = {}
+        #: (tool, args) -> (loop, future of (payload, as_of), started fresh?)
+        #: for reads in flight.
+        self._inflight: dict[str, tuple[Any, "asyncio.Future[tuple[dict, datetime]]", bool]] = {}
 
     # ----------------------------------------------------------------- guards
     def _check_user(self, user_id: str) -> None:
@@ -309,6 +337,70 @@ class IndMoneyConnector(PortfolioConnector):
             attempt += 1
             await self._sleep(self._backoff(limited.retry_after))
 
+    async def _read(self, tool: str, arguments: Optional[dict] = None) -> tuple[dict, datetime]:
+        """`_call` plus the time of the read, shared between concurrent callers.
+
+        Returns ``(payload, as_of)`` where ``as_of`` is when the source actually
+        answered. See :data:`SHARED_READ_SECONDS` for why and how reads are shared.
+        """
+        if tool not in _SHARED_TOOLS:
+            payload = await self._call(tool, arguments)
+            return payload, self._clock()
+        key = tool + "|" + json.dumps(arguments or {}, sort_keys=True)
+        fresh = fresh_reads_requested()
+        now = time.monotonic()
+        # Copies, so no caller can mutate another caller's `raw`.
+        if not fresh:
+            hit = self._shared.get(key)
+            if hit is not None and now - hit[0] <= SHARED_READ_SECONDS:
+                return copy.deepcopy(hit[1]), hit[2]
+        running = self._inflight.get(key)
+        # A deliberate re-read may only join a read that was itself started as
+        # one (Refresh fires summary and holdings together; both want the
+        # post-click reading, and one call gives it to both).
+        while (
+            running is not None
+            and running[0] is asyncio.get_running_loop()
+            and (running[2] or not fresh)
+        ):
+            try:
+                payload, as_of = await asyncio.shield(running[1])
+            except asyncio.CancelledError:
+                # The caller that started the read was cancelled (its client
+                # went away). That is no answer for *this* caller: unless it is
+                # being cancelled itself, it reads on its own instead.
+                task = asyncio.current_task()
+                if not running[1].cancelled() or (task is not None and task.cancelling()):
+                    raise
+                running = self._inflight.get(key)
+                continue
+            return copy.deepcopy(payload), as_of
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[tuple[dict, datetime]] = loop.create_future()
+        self._inflight[key] = (loop, future, fresh)
+        try:
+            payload = await self._call(tool, arguments)
+            as_of = self._clock()
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+                future.exception()  # joined callers re-raise it; nobody else must
+            raise
+        else:
+            future.set_result((payload, as_of))
+            stamp = time.monotonic()
+            self._shared = {
+                k: v for k, v in self._shared.items() if stamp - v[0] <= SHARED_READ_SECONDS
+            }
+            self._shared[key] = (stamp, copy.deepcopy(payload), as_of)
+            return payload, as_of
+        finally:
+            if self._inflight.get(key, (None, None, None))[1] is future:
+                self._inflight.pop(key, None)
+
     async def _invoke(self, tool: str, arguments: Optional[dict]) -> Any:
         """Call the transport, translating every failure into a typed one.
 
@@ -347,8 +439,7 @@ class IndMoneyConnector(PortfolioConnector):
     # -------------------------------------------------------------- interface
     async def fetch_snapshot(self, user_id: str) -> PortfolioSnapshot:
         self._check_user(user_id)
-        payload = await self._call(_TOOL_SNAPSHOT)
-        as_of = self._clock()
+        payload, as_of = await self._read(_TOOL_SNAPSHOT)
 
         net_worth = _decimal_at(_TOOL_SNAPSHOT, "total_networth", payload.get("total_networth"))
         if net_worth is None:
@@ -407,8 +498,7 @@ class IndMoneyConnector(PortfolioConnector):
                 "them off fetch_snapshot().by_asset_type instead."
             )
 
-        payload = await self._call(_TOOL_HOLDINGS, {"asset_type": asset_type.value})
-        as_of = self._clock()
+        payload, as_of = await self._read(_TOOL_HOLDINGS, {"asset_type": asset_type.value})
 
         # The live-trading envelope reports a broker-side fetch failure in a
         # flag while still returning `holdings: []`. Mapping that to an empty
@@ -474,10 +564,18 @@ class IndMoneyConnector(PortfolioConnector):
 
     async def fetch_sips(self, user_id: str) -> list[Sip]:
         self._check_user(user_id)
+        kinds = (SipKind.MF, SipKind.IND_STOCK)
+        # Two different tools, so reading them together spends no extra budget
+        # on either per-tool limit; it only stops paying their round trips in
+        # series. Errors keep their order: the MF failure wins, as before.
+        reads = await asyncio.gather(
+            *(self._read(_SIP_TOOL[kind]) for kind in kinds), return_exceptions=True
+        )
         sips: list[Sip] = []
-        for kind in (SipKind.MF, SipKind.IND_STOCK):
-            payload = await self._call(_SIP_TOOL[kind])
-            as_of = self._clock()
+        for kind, read in zip(kinds, reads):
+            if isinstance(read, BaseException):
+                raise read
+            payload, as_of = read
             rows = _require_list(_SIP_TOOL[kind], payload, _SIP_ROWS_KEY[kind])
             for index, row in enumerate(rows):
                 sips.append(self._sip(row, kind, index, as_of))

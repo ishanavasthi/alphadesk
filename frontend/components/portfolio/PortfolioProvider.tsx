@@ -24,6 +24,7 @@ import {
   startAuthLogin,
   type AllocationSlice,
   type BatchBucket,
+  type BatchHoldingsResponse,
   type HoldingExclusion,
   type ManualFd,
   type OverviewComplete,
@@ -421,6 +422,18 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           }
         }
       };
+      // When nothing is remembered (or on Refresh) the holdings walk is certain,
+      // so it goes out *with* the summary instead of one full browser↔backend
+      // round trip after it: the backend works out the bucket list itself, and
+      // the two requests share one source read of the snapshot there. Its result
+      // is only ever applied after the summary succeeds — a gate (signed out,
+      // unlinked, locked) still wins and the early response is dropped unread.
+      const earlyHoldings =
+        memory === null
+          ? timed("holdings/all", getPortfolioHoldingsAll(signal, reload.fresh))
+          : null;
+      // Never an unhandled rejection: the gate path below may not read it.
+      earlyHoldings?.catch(() => undefined);
       const [summaryOutcome, historyOutcome] = await Promise.allSettled([
         timed("summary", getPortfolioSummary(signal, reload.fresh)),
         timed("history", getPortfolioHistory(HISTORY_DAYS, signal)),
@@ -486,6 +499,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           setLoadingHoldings,
           setThrottle,
           reload.fresh,
+          earlyHoldings,
         );
       }
       if (signal.aborted) return;
@@ -918,6 +932,8 @@ async function loadHoldings(
   setLoadingHoldings: (value: boolean) => void,
   setThrottle: (value: number | null) => void,
   fresh = false,
+  /** The batch, already requested alongside the summary (first load / Refresh). */
+  inFlight: Promise<BatchHoldingsResponse> | null = null,
 ): Promise<Bucket[]> {
   const wanted = new Map<string, { label: string; value: number | null }>();
   for (const slice of snapshot.by_asset_type) {
@@ -958,7 +974,7 @@ async function loadHoldings(
   setLoadingHoldings(true);
   let byType = new Map<string, BatchBucket>();
   try {
-    const response = await getPortfolioHoldingsAll(signal, fresh);
+    const response = await (inFlight ?? getPortfolioHoldingsAll(signal, fresh));
     if (signal.aborted) return [];
     byType = new Map(response.buckets.map((bucket) => [bucket.asset_type, bucket]));
   } catch (err) {

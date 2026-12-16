@@ -67,6 +67,7 @@ from portfolio.connectors import (
     IndMoneyConnector,
     PortfolioConnector,
     StubConnector,
+    fresh_reads,
 )
 from portfolio.errors import (
     NonInrValue,
@@ -338,8 +339,15 @@ def evict_connector(user_id: str) -> None:
     decrypted tokens. When the account is deleted the connector must go too, or a
     later request under a re-used id could be served by a stale one carrying
     credentials that no longer belong to anyone.
+
+    The user's open IND Money MCP sessions (`tools.mcp_sessions`) go with it:
+    each was opened with that user's bearer, so unlink, relink and account
+    deletion must not leave one behind.
     """
     _connectors.pop(user_id, None)
+    from tools.mcp_sessions import close_sessions
+
+    close_sessions(user_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -700,7 +708,10 @@ async def summary(
                     return {**payload, "manual": await _manual_block(session, user_id)}
 
     try:
-        payload = await _read_summary_payload(user_id, connector, session, request)
+        # `fresh` (the Refresh button) must reach the source, never a reading
+        # the connector is sharing between this user's concurrent callers.
+        with fresh_reads(fresh):
+            payload = await _read_summary_payload(user_id, connector, session, request)
     except PortfolioSourceError as exc:
         _fail(exc)
 
@@ -836,8 +847,9 @@ async def holdings_all(
     retry_after}` with the same status vocabulary the walk had. Rate-limit
     discipline is unchanged: the same calls, paced in one place instead of N.
 
-    The bucket set comes from the cached summary when fresh enough, else one
-    snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
+    The bucket set comes from the cached summary — fresh, or stale inside the
+    summary's stale-while-revalidate window, since that is the row the reader
+    is being shown — else one snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
     whole call — there is no bucket list without it.
     """
     asset_names: list[str] = []
@@ -847,6 +859,21 @@ async def holdings_all(
                 session, user_id, portfolio_cache.summary_key(),
                 max_age=SUMMARY_TTL_SECONDS,
             )
+        if summary_cached is None and session is not None:
+            # Past the TTL but inside the stale-while-revalidate window, the
+            # summary row is exactly what `/summary` is serving this reader
+            # right now, and the dashboard maps the batch onto *that* row's
+            # buckets. Taking the list from it keeps the two in step and saves
+            # a source round trip in front of every bucket read; the summary's
+            # own background revalidation re-reads the snapshot regardless.
+            with span(request, CACHE):
+                stale = await portfolio_cache.get_with_age(
+                    session, user_id, portfolio_cache.summary_key()
+                )
+            if stale is not None:
+                age = (datetime.now(timezone.utc) - stale[1]).total_seconds()
+                if age <= SUMMARY_STALE_MAX_SECONDS:
+                    summary_cached = stale[0]
         if summary_cached is not None:
             asset_names = [
                 s.get("asset_type", "")
@@ -855,7 +882,7 @@ async def holdings_all(
             ]
     if not asset_names:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 snapshot = await connector.fetch_snapshot(user_id)
         except PortfolioSourceError as exc:
             _fail(exc)
@@ -902,7 +929,8 @@ async def holdings_all(
                 request, user_id, connector, asset_type
             )
 
-    fetched = await asyncio.gather(*(_one(t) for t in missing))
+    with fresh_reads(fresh):
+        fetched = await asyncio.gather(*(_one(t) for t in missing))
     # Phase 3 — serialize + cache, sequential again. Only `ok` rows are
     # cached, and the FD manual merge stays after the write (B10): manual rows
     # are freshly valued on every read, never baked into the vendor answer.
@@ -969,7 +997,7 @@ async def holdings(
             )
     if payload is None:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 rows = await connector.fetch_holdings(user_id, parsed)
         except PortfolioSourceError as exc:
             _fail(exc)

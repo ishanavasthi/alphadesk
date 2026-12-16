@@ -6,11 +6,14 @@ import { render, screen, waitFor } from "@testing-library/react";
  *
  * The provider used to read the summary first and only then ask for the
  * history — two independent reads paying two serial roundtrips before the
- * page could settle. They now go out together; the holdings walk still waits
- * for the summary because it needs the snapshot's bucket list.
+ * page could settle. They now go out together. On a first load (nothing
+ * remembered) the holdings batch joins them: the backend derives the bucket
+ * list itself, so waiting for the summary only cost a browser↔backend round
+ * trip (~230 ms from India to us-east-1, plus a CORS preflight).
  *
- * Pinned here: with neither request resolved, both fetches are already in
- * flight. A regression to sequential reads fails this test.
+ * Pinned here: with no request resolved, all three fetches are already in
+ * flight. A regression to sequential reads fails this test. And a gate still
+ * wins: the early batch is never applied when the summary says unauthorized.
  */
 
 vi.mock("@/lib/auth", async () => {
@@ -98,11 +101,13 @@ describe("parallel first load", () => {
     vi.clearAllMocks();
   });
 
-  it("fires summary and history together", async () => {
+  it("fires summary, history and the holdings batch together", async () => {
     const summaryGate = deferred<typeof summary>();
     const historyGate = deferred<{ points: []; last_captured_at: null }>();
     vi.mocked(getPortfolioSummary).mockReturnValue(summaryGate.promise as never);
     vi.mocked(getPortfolioHistory).mockReturnValue(historyGate.promise as never);
+    const holdingsGate = deferred<{ buckets: [] }>();
+    vi.mocked(getPortfolioHoldingsAll).mockReturnValue(holdingsGate.promise as never);
 
     render(
       <PortfolioProvider>
@@ -110,11 +115,13 @@ describe("parallel first load", () => {
       </PortfolioProvider>,
     );
 
-    // Neither request has resolved, yet both must already be in flight.
+    // No request has resolved, yet all three must already be in flight.
     await waitFor(() => {
       expect(vi.mocked(getPortfolioSummary)).toHaveBeenCalledTimes(1);
       expect(vi.mocked(getPortfolioHistory)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(getPortfolioHoldingsAll)).toHaveBeenCalledTimes(1);
     });
+    holdingsGate.resolve({ buckets: [] });
 
     summaryGate.resolve(summary);
     historyGate.resolve({ points: [], last_captured_at: null });
@@ -148,5 +155,30 @@ describe("parallel first load", () => {
 
     await waitFor(() => expect(screen.getByText(/MF=ok/)).toBeTruthy());
     expect(screen.getByText(/FD=unsupported/)).toBeTruthy();
+  });
+
+  it("never applies the early batch when the summary gates", async () => {
+    vi.mocked(getPortfolioSummary).mockRejectedValue(
+      Object.assign(new Error("Sign in"), { code: "unauthorized", status: 401 }),
+    );
+    vi.mocked(getPortfolioHistory).mockResolvedValue({
+      points: [],
+      last_captured_at: null,
+    } as never);
+    vi.mocked(getPortfolioHoldingsAll).mockResolvedValue({
+      buckets: [{ asset_type: "MF", status: "ok", holdings: [], retry_after: null }],
+    } as never);
+
+    render(
+      <PortfolioProvider>
+        <Probe />
+      </PortfolioProvider>,
+    );
+
+    await waitFor(() => expect(vi.mocked(getPortfolioSummary)).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 20));
+    // The gate renders in place of the children: no bucket ever reaches them.
+    expect(screen.queryByText(/MF=ok/)).toBeNull();
+    expect(screen.queryByText(/worth:/)).toBeNull();
   });
 });

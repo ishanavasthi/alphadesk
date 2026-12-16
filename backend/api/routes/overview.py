@@ -52,7 +52,7 @@ from agents.portfolio.metrics import (
 from agents.portfolio.spend import get_limiter
 from api.routes.portfolio import _fail, connector_for_request, portfolio_identity
 from graph.portfolio_graph import overview_stream
-from portfolio.connectors import PortfolioConnector
+from portfolio.connectors import PortfolioConnector, fresh_reads
 from portfolio.errors import PortfolioSourceError
 from portfolio.models import AssetType, PortfolioSnapshot
 from services import exclusions, portfolio_cache
@@ -62,10 +62,13 @@ _log = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/portfolio", tags=["portfolio", "overview"])
 
-#: Polite spacing between per-asset-type holdings calls (the source rate-limits
-#: 15/min per tool). Best-effort: a bucket that fails is skipped, its
+#: Concurrent per-asset-type holdings reads, the same bound the dashboard's
+#: `/holdings/all` batch uses. These calls used to be made one after another
+#: with polite spacing; that politeness bought nothing — the call *count* is
+#: what the 15/min per-tool limit meters — and it cost one full source round
+#: trip per bucket. Best-effort: a bucket that fails is skipped, its
 #: concentration contribution simply absent rather than fatal.
-_HOLDINGS_SPACING_S = 0.15
+_HOLDINGS_CONCURRENCY = 4
 
 _SSE_HEADERS = {
     "Cache-Control": "no-cache",
@@ -134,14 +137,19 @@ async def _gather_holdings(
         seen.add(at.value)
         wanted.append(at)
 
-    for i, asset_type in enumerate(wanted):
-        if i:
-            await asyncio.sleep(_HOLDINGS_SPACING_S)
-        try:
-            rows = await connector.fetch_holdings(user_id, asset_type)
-        except PortfolioSourceError:
-            _log.info("overview: skipping bucket %s (source error)", asset_type.value)
-            continue
+    semaphore = asyncio.Semaphore(_HOLDINGS_CONCURRENCY)
+
+    async def _one(asset_type: AssetType) -> list:
+        async with semaphore:
+            try:
+                return await connector.fetch_holdings(user_id, asset_type)
+            except PortfolioSourceError:
+                _log.info("overview: skipping bucket %s (source error)", asset_type.value)
+                return []
+
+    # `gather` keeps the snapshot's bucket order, so the rows arrive in the
+    # same order the sequential walk produced.
+    for rows in await asyncio.gather(*(_one(t) for t in wanted)):
         holdings.extend(rows)
     return holdings
 
@@ -204,11 +212,24 @@ async def overview(
             )
 
     # --- 1. Verified data → metrics (raises typed HTTP on a source failure) ---
-    try:
-        snapshot = await connector.fetch_snapshot(user_id)
-        holdings = await _gather_holdings(connector, user_id, snapshot)
-    except PortfolioSourceError as exc:
-        _fail(exc)  # -> HTTPException, matches the dashboard's error contract
+    # Regenerate (`force`) re-reads the source; an ordinary open shares the
+    # reading the dashboard's own routes made moments ago (same user, same
+    # connector — see `IndMoneyConnector._read`), so a cold open no longer asks
+    # the source every question twice. The SIP reads do not depend on the
+    # snapshot, so they run alongside the holdings instead of after them.
+    with fresh_reads(force):
+        try:
+            snapshot = await connector.fetch_snapshot(user_id)
+        except PortfolioSourceError as exc:
+            _fail(exc)  # -> HTTPException, matches the dashboard's error contract
+        # `_gather_sips` never raises; `_gather_holdings` raises nothing but a
+        # bug, which must not leave a SIP read orphaned.
+        sips_task = asyncio.ensure_future(_gather_sips(connector, user_id))
+        try:
+            holdings = await _gather_holdings(connector, user_id, snapshot)
+        except BaseException:
+            sips_task.cancel()
+            raise
 
     # Holdings the user excluded leave the metrics the same way they leave the
     # dashboard's totals; `_history` below is already adjusted server-side.
@@ -216,7 +237,7 @@ async def overview(
         snapshot, holdings, await exclusions.safe_excluded_keys(session, user_id)
     )
 
-    sips = await _gather_sips(connector, user_id)
+    sips = await sips_task
     history = await _history(session, user_id)
     metrics = compute_metrics(snapshot, holdings, history=history, sips=sips)
     metrics_payload = metrics_json(metrics)

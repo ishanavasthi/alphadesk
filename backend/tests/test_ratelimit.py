@@ -146,5 +146,24 @@ def test_options_is_exempt_from_the_count(
     assert _post(client, "/auth/login").status_code != 429
 
 
+def test_a_preflight_answer_is_reusable_for_two_hours(client: TestClient) -> None:
+    """Every dashboard read carries `Authorization`, so each URL is preflighted.
+
+    From India each preflight is a full round trip to us-east-1 (~230 ms) in
+    front of the real request. 7200 s is Chromium's ceiling for reusing the
+    answer; the old 600 s default re-paid it on any visit after ten minutes.
+    """
+    resp = client.options(
+        "/portfolio/summary",
+        headers={
+            "Origin": "http://localhost:3000",
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.headers.get("access-control-max-age") == "7200"
+
+
 def test_all_three_expensive_surfaces_are_guarded() -> None:
     assert set(GUARDED_PATHS) == {"/analyze", "/portfolio/overview", "/auth/login"}
