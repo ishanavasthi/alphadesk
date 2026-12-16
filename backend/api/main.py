@@ -726,8 +726,17 @@ async def auth_login_endpoint(
 async def auth_logout_endpoint(
     user_id: str = Depends(_link_identity),
 ) -> Dict[str, object]:
-    """Unlink IND Money for the signed-in user: revoke upstream, then delete."""
-    return await logout(user_id)
+    """Unlink IND Money for the signed-in user: revoke upstream, then delete.
+
+    Drops the caller's cached connector and `AuthStore` like `/auth/unlink`
+    does: the connector remembers a revocation, and a cached store that still
+    believes in its deleted row is what made the next `/auth/status` answer
+    `revoked` (Reconnect) instead of not-linked (Connect) — issue #80.
+    """
+    result = await logout(user_id)
+    evict_connector(user_id)
+    forget_auth_store(user_id)
+    return result
 
 
 async def _has_broker_link(session: Optional[AsyncSession], user_id: str) -> bool:

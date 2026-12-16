@@ -22,6 +22,7 @@ from datetime import timedelta
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 
@@ -445,10 +446,92 @@ async def test_a_transient_refresh_failure_is_not_revocation(
 
     status = await store.status_verified()
 
-    assert status["authenticated"] is False
+    # Still linked, just not verified right now (issue #80): reporting it logged
+    # out is what put Reconnect up and hid Disconnect during an outage.
+    assert status["authenticated"] is True
+    assert status["unverified"] is True
     assert status["revoked"] is False
     row = await _row(db_env, USER_A)
     assert row is not None and row.status == "active", "credentials survive a 5xx"
+
+
+@pytest.mark.parametrize("failure", ["network", 429, 408, 502])
+async def test_a_transient_refresh_failure_keeps_the_link_linked(
+    db_env: Any, broker: FakeBroker, failure: Any
+) -> None:
+    """Only a verdict on the grant is revocation; an outage is not (issue #80)."""
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    store._expires_at = 0.0
+    if failure == "network":
+        broker.token_error = httpx.ConnectError("connection refused")
+    else:
+        broker.token_status = failure
+
+    with pytest.raises(auth.MCPAuthError) as excinfo:
+        await store.get_token()
+    assert not isinstance(excinfo.value, auth.MCPAuthInvalid)
+
+    status = await store.status_verified()
+    assert status["authenticated"] is True and status["revoked"] is False
+    row = await _row(db_env, USER_A)
+    assert row is not None and row.status == "active"
+    assert row.refresh_token_enc is not None and row.client_id == "cli-1"
+
+    # And once the source answers again, the same link just works.
+    broker.token_error = None
+    broker.token_status = 200
+    assert (await store.status_verified()).get("unverified") is None
+
+
+async def test_invalid_grant_is_revoked(db_env: Any, broker: FakeBroker) -> None:
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    store._expires_at = 0.0
+    broker.token_status = 400
+    broker.token_body = {"error": "invalid_grant"}
+
+    status = await store.status_verified()
+
+    assert status["authenticated"] is False and status["revoked"] is True
+
+
+async def test_after_logout_the_same_store_reports_not_linked_not_revoked(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """Disconnect means Connect next, not Reconnect (issue #80).
+
+    The cached store hydrated from the row before logout; logout deleted the
+    row but the store still believed in it, so the next status poll answered
+    `revoked`.
+    """
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    assert (await store.status_verified())["authenticated"] is True
+
+    await auth.logout(USER_A)
+
+    status = await auth.AuthStore.for_user(USER_A).status_verified()
+    assert status["authenticated"] is False
+    assert status["revoked"] is False
+    assert await _row(db_env, USER_A) is None
+
+
+async def test_a_never_linked_user_is_not_reported_revoked(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """No link is not a revoked link (issue #80).
+
+    With no stored credential, `status_verified` used to set `_revoked = True`
+    before answering. That made a first-time user's status say "revoked", so the
+    Lab offered "Reconnect" to someone who had never connected. Revoked means a
+    stored grant was rejected; with no row there is nothing to reject.
+    """
+    status = await auth.auth_status(USER_A)
+
+    assert status["authenticated"] is False
+    assert status["revoked"] is False
+    assert await _row(db_env, USER_A) is None
 
 
 # --------------------------------------------------------------------------- #

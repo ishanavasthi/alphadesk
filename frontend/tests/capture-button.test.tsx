@@ -23,6 +23,7 @@ function bar(captureState: CaptureState) {
       linkHealth="linked"
       demo={false}
       onRefresh={() => {}}
+      onReconnect={() => {}}
       refreshing={false}
       cooldown={0}
       onCapture={() => {}}

@@ -46,11 +46,21 @@ export const SERVER_STATE_TTL_MS = 10 * 60 * 1000;
 export const AUTH_URL_TTL_MS = 8 * 60 * 1000;
 
 /**
+ * Whether this consent is for a first link or for replacing a dead one.
+ *
+ * Same grant, same screen, different sentence: a reader whose access was
+ * revoked is not "connecting" for the first time, and telling them they are
+ * would hide the fact that an old connection is being replaced (issue #80).
+ */
+export type LinkConsentMode = "connect" | "reconnect";
+
+/**
  * Drive an OAuth start through a consent screen.
  *
- * `begin(proceed)` opens the dialog and starts fetching the authorization URL
- * right away; `proceed(url)` runs only if the user agrees, with the URL already
- * in hand in the normal case. `dialog` is the node the call site renders.
+ * `begin(proceed, mode?)` opens the dialog and starts fetching the authorization
+ * URL right away; `proceed(url)` runs only if the user agrees, with the URL
+ * already in hand in the normal case. `mode` only changes the wording (a
+ * reconnect replaces a dead link). `dialog` is the node the call site renders.
  *
  * The prefetched URL (and any in-flight request) is kept across open/cancel
  * cycles, so re-opening the screen does not register a new client or write
@@ -59,10 +69,11 @@ export const AUTH_URL_TTL_MS = 8 * 60 * 1000;
  * in-flight request or retries a failed one.
  */
 export function useLinkConsent(): {
-  begin: (proceed: (url: string) => void) => void;
+  begin: (proceed: (url: string) => void, mode?: LinkConsentMode) => void;
   dialog: ReactNode;
 } {
   const [open, setOpen] = useState(false);
+  const [mode, setMode] = useState<LinkConsentMode>("connect");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const proceedRef = useRef<null | ((url: string) => void)>(null);
@@ -92,8 +103,9 @@ export function useLinkConsent(): {
   }, []);
 
   const begin = useCallback(
-    (proceed: (url: string) => void) => {
+    (proceed: (url: string) => void, nextMode: LinkConsentMode = "connect") => {
       proceedRef.current = proceed;
+      setMode(nextMode);
       setError(null);
       setOpen(true);
       // Warm the URL while the screen is read. A failure is silent here: Agree
@@ -147,6 +159,7 @@ export function useLinkConsent(): {
     dialog: (
       <LinkConsentDialog
         open={open}
+        mode={mode}
         pending={pending}
         error={error}
         onAgree={agree}
@@ -158,18 +171,21 @@ export function useLinkConsent(): {
 
 function LinkConsentDialog({
   open,
+  mode,
   pending,
   error,
   onAgree,
   onCancel,
 }: {
   open: boolean;
+  mode: LinkConsentMode;
   pending: boolean;
   error: string | null;
   onAgree: () => void;
   onCancel: () => void;
 }) {
   if (!open) return null;
+  const reconnect = mode === "reconnect";
   return (
     <div
       role="presentation"
@@ -193,11 +209,14 @@ function LinkConsentDialog({
         className="w-full max-w-md rounded-lg border border-border bg-background p-5 text-foreground shadow-xl"
       >
         <h2 id="link-consent-title" className="text-base font-semibold tracking-[-0.01em]">
-          Before you connect IND Money
+          {reconnect ? "Reconnect IND Money" : "Before you connect IND Money"}
         </h2>
         <p className="mt-1.5 text-[13px] leading-relaxed text-muted-foreground">
-          Connecting gives AlphaDesk <b className="font-semibold text-foreground">read-only</b>{" "}
-          access, over IND Money&rsquo;s OAuth, to:
+          {reconnect
+            ? "Reconnecting replaces the stored connection and gives AlphaDesk "
+            : "Connecting gives AlphaDesk "}
+          <b className="font-semibold text-foreground">read-only</b> access, over
+          IND Money&rsquo;s OAuth, to:
         </p>
         <ul className="mt-2.5 space-y-1.5 text-[13px]">
           {CONSENT_READS.map((item) => (
@@ -247,7 +266,13 @@ function LinkConsentDialog({
             onClick={onAgree}
             className="rounded-md bg-[var(--adp-accent)] px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110"
           >
-            {pending ? "Connecting…" : "Agree & connect"}
+            {pending
+              ? reconnect
+                ? "Reconnecting…"
+                : "Connecting…"
+              : reconnect
+                ? "Agree & reconnect"
+                : "Agree & connect"}
           </button>
         </div>
       </div>

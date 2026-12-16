@@ -16,8 +16,21 @@ const LINK_LABEL: Record<PortfolioSummary["link_health"], { text: string; ok: bo
   linked: { text: "IND Money · linked", ok: true },
   expiring: { text: "IND Money · renewing", ok: false },
   needs_relink: { text: "IND Money · relink needed", ok: false },
-  revoked: { text: "IND Money · access revoked", ok: false },
+  // The chip states the next step, not just the diagnosis: a dead grant has
+  // nothing worth disconnecting, so the only useful press is a fresh OAuth
+  // start that overwrites it (issue #80).
+  revoked: { text: "IND Money · reconnect", ok: false },
 };
+
+/**
+ * States whose stored grant is dead: pressing the chip reconnects.
+ *
+ * `needs_relink` (no usable credential, or a row we cannot decrypt) has the
+ * same remedy as an explicit revocation, so it gets the same one press.
+ */
+function isDeadLink(health: PortfolioSummary["link_health"] | null): boolean {
+  return health === "revoked" || health === "needs_relink";
+}
 
 /** What the Capture button is currently saying. */
 export type CaptureState =
@@ -75,11 +88,14 @@ export function PortfolioTopBar({
   cooldown,
   onCapture,
   captureState = "idle",
+  onReconnect,
 }: {
   linkHealth: PortfolioSummary["link_health"] | null;
   demo: boolean;
   onRefresh: () => void;
   refreshing: boolean;
+  /** Replace a revoked / unreadable link; starts OAuth, never unlinks first. */
+  onReconnect: () => void;
   /**
    * A revalidation is in flight behind the painted values (issue #78, phase 2).
    * Subtle on purpose: the numbers on screen are real, they are just being
@@ -92,6 +108,7 @@ export function PortfolioTopBar({
   captureState?: CaptureState;
 }) {
   const link = linkHealth ? LINK_LABEL[linkHealth] : null;
+  const dead = isDeadLink(linkHealth);
   const [unlinking, setUnlinking] = useState(false);
   // min-height, not height: the actions wrap to a second row at 375px, and a
   // fixed 56px header would let them spill over the page title.
@@ -143,21 +160,30 @@ export function PortfolioTopBar({
       >
         ◫ {CAPTURE_LABEL[captureState]}
       </Button>
-      {/* The link chip is also where the link is *ended* (issue #13): the status
-          the reader is already looking at is the obvious place to press to
-          disconnect, and it saves inventing a second control for a rare act. */}
+      {/* The link chip is also where the link is acted on. A live link is
+          *ended* there (issue #13) — the status the reader is already looking at
+          is the obvious place to press to disconnect. A dead link is the
+          opposite: there is nothing to disconnect, so the same press starts a
+          fresh authorization and the callback overwrites the row (issue #80),
+          instead of forcing remove-then-add. */}
       {link ? (
         <button
           type="button"
-          onClick={() => setUnlinking(true)}
-          title="Disconnect IND Money from AlphaDesk"
+          onClick={() => (dead ? onReconnect() : setUnlinking(true))}
+          title={
+            dead
+              ? "Reconnect IND Money"
+              : "Disconnect IND Money from AlphaDesk"
+          }
           className="rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
           <Chip tone={link.ok ? "ok" : "warn"}>{link.text}</Chip>
         </button>
       ) : null}
+      {/* Only a live link can be disconnected here; a dead one never opens the
+          unlink dialog, whose copy would be asking to remove what is gone. */}
       <UnlinkDialog
-        open={unlinking}
+        open={unlinking && !dead}
         onOpenChange={setUnlinking}
         // The next summary read answers `not_linked`, which is what puts the
         // Connect gate back up in place of the dashboard.

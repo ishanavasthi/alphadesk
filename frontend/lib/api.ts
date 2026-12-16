@@ -283,6 +283,11 @@ export interface AuthStatus {
   revoked?: boolean;
   /** A stored link the server can no longer decrypt (the encryption key moved). */
   undecryptable?: boolean;
+  /**
+   * Still linked, but the token could not be renewed just now (network error,
+   * IND Money 5xx/429). Not a dead link: Disconnect stays, no Reconnect.
+   */
+  unverified?: boolean;
   /** Whose status this is, or null when the caller could not be identified. */
   user_id?: string | null;
 }

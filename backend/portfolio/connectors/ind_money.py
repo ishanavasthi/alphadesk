@@ -628,7 +628,15 @@ class IndMoneyConnector(PortfolioConnector):
             self._revoked = True
             return LinkHealth.REVOKED
         except MCPAuthError:
-            return LinkHealth.NEEDS_RELINK
+            # Transient: the credential may be fine. Not a dead link (that would
+            # offer Reconnect and hide Disconnect for a working grant, issue
+            # #80); "not yet renewed" is the honest reading.
+            return LinkHealth.EXPIRING
+
+        if status.get("unverified"):
+            # Credentials held, refresh failed transiently (see
+            # `status_verified`): usable once the source answers again.
+            return LinkHealth.EXPIRING
 
         if status.get("undecryptable"):
             # A stored link the server can no longer decrypt (rotated or lost

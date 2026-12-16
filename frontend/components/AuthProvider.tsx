@@ -8,7 +8,12 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { getAuthStatus, logoutAuth, wakeBackend } from "@/lib/api";
+import {
+  getAuthStatus,
+  logoutAuth,
+  wakeBackend,
+  type AuthStatus,
+} from "@/lib/api";
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 
 /** Turn a fetch/HTTP failure into something a user can act on. */
@@ -25,11 +30,20 @@ function describe(err: unknown): string {
 interface AuthContextValue {
   /** null while the first status check is in flight. */
   authed: boolean | null;
+  /**
+   * There is a stored link the source no longer accepts (or we cannot read):
+   * the useful action is a reconnect, not a disconnect. Matches the
+   * dashboard's `revoked` / `needs_relink` link health (issue #80), so the Lab
+   * and `/portfolio` say the same thing about the same dead link.
+   */
+  needsReconnect: boolean;
   /** True while we are pinging a cold/sleeping backend back into service. */
   waking: boolean;
   busy: boolean;
   error: string | null;
   connect: () => Promise<void>;
+  /** OAuth start for a dead link; same flow, reconnect wording. */
+  reconnect: () => Promise<void>;
   disconnect: () => Promise<void>;
   refresh: () => Promise<boolean>;
 }
@@ -43,20 +57,39 @@ const AuthContext = createContext<AuthContextValue | null>(null);
  */
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [needsReconnect, setNeedsReconnect] = useState(false);
   const [busy, setBusy] = useState(false);
   const [waking, setWaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  /**
+   * Take both facts from one status answer.
+   *
+   * `revoked` and `undecryptable` are different causes with the same fix, so
+   * they collapse into one "reconnect" flag here: the Lab offers exactly the
+   * action the dashboard's revoked/needs_relink chip does.
+   */
+  const applyStatus = useCallback((s: AuthStatus) => {
+    setAuthed(s.authenticated);
+    // Only a link that is not usable can need reconnecting. A link the server
+    // still holds (including an `unverified` one, mid IND Money outage) keeps
+    // its Disconnect; a flag that contradicts `authenticated` never hides it.
+    setNeedsReconnect(
+      !s.authenticated && (Boolean(s.revoked) || Boolean(s.undecryptable)),
+    );
+  }, []);
+
   const refresh = useCallback(async (): Promise<boolean> => {
     try {
       const s = await getAuthStatus();
-      setAuthed(s.authenticated);
+      applyStatus(s);
       return s.authenticated;
     } catch {
       setAuthed(false);
+      setNeedsReconnect(false);
       return false;
     }
-  }, []);
+  }, [applyStatus]);
 
   // Warm-up ping. The backend sleeps when idle (free Hugging Face Space), and
   // the first request after a sleep only kicks off a ~1 min cold start. Rather
@@ -66,7 +99,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (async () => {
       try {
         const s = await getAuthStatus();
-        setAuthed(s.authenticated);
+        applyStatus(s);
       } catch {
         setWaking(true);
         const up = await wakeBackend({ signal: controller.signal });
@@ -105,12 +138,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     beginConsent(runConnect);
   }, [busy, beginConsent, runConnect]);
 
+  // A dead link is replaced by the same OAuth start, never by an unlink first
+  // (issue #80). Only the consent wording differs: it says the old connection
+  // is being replaced rather than that a first one is being made.
+  const reconnect = useCallback(async () => {
+    if (busy) return;
+    beginConsent(runConnect, "reconnect");
+  }, [busy, beginConsent, runConnect]);
+
   const disconnect = useCallback(async () => {
     if (busy) return;
     setBusy(true);
     try {
       await logoutAuth();
       setAuthed(false);
+      setNeedsReconnect(false);
       setError(null);
     } catch (err) {
       setError(describe(err));
@@ -120,7 +162,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [busy]);
 
   return (
-    <AuthContext.Provider value={{ authed, waking, busy, error, connect, disconnect, refresh }}>
+    <AuthContext.Provider
+      value={{
+        authed,
+        needsReconnect,
+        waking,
+        busy,
+        error,
+        connect,
+        reconnect,
+        disconnect,
+        refresh,
+      }}
+    >
       {children}
       {consentDialog}
     </AuthContext.Provider>

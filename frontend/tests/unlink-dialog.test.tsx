@@ -29,6 +29,7 @@ function bar(onRefresh = () => {}) {
       linkHealth="linked"
       demo={false}
       onRefresh={onRefresh}
+      onReconnect={() => {}}
       refreshing={false}
       cooldown={0}
       onCapture={() => {}}

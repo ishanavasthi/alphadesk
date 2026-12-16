@@ -140,6 +140,11 @@ DEFAULT_SCOPE = "portfolio:read market:read"
 #: worthless by the time it is found.
 STATE_TTL_SECONDS = 600
 
+#: Token-endpoint statuses that are a *verdict* on the refresh (RFC 6749 §5.2:
+#: OAuth errors are 400, client-authentication failures 401; some servers use
+#: 403 for a revoked grant). Every other failure is treated as transient.
+_DEFINITIVE_REFRESH_STATUSES = frozenset({400, 401, 403})
+
 #: Seconds of remaining life below which an access token is treated as expired.
 _EXPIRY_SKEW_SECONDS = 60
 
@@ -456,6 +461,12 @@ class AuthStore:
         #: Set when a link row exists but `TOKEN_ENCRYPTION_KEY` cannot read it.
         #: Distinct from `_revoked`: nothing was revoked, we just lost the key.
         self._undecryptable = False
+        #: Whether a `broker_links` row exists (or was written) for this user.
+        #: A status poll with no credentials reports `revoked` only when there
+        #: was a link to reject: a user who never connected has nothing revoked,
+        #: and calling that state "revoked" is what made the Lab offer
+        #: "Reconnect" to someone on their first visit.
+        self._has_row = False
 
     # ------------------------------------------------------------- factories
     @classmethod
@@ -556,6 +567,7 @@ class AuthStore:
         row is treated as **unusable but present** — `needs_relink`, never
         `revoked` (nobody revoked anything) and never a crash.
         """
+        self._has_row = True
         self._expires_at = _epoch(row.expires_at)
         self._client_id = row.client_id
         self._redirect_uri = row.redirect_uri
@@ -652,6 +664,7 @@ class AuthStore:
                     )
                 )
                 await session.commit()
+                self._has_row = True
 
         if self._is_local_dev():
             self._persist_file()
@@ -758,6 +771,10 @@ class AuthStore:
             self._redirect_uri = None
             self._scope = None
             self._revoked = False
+            # The row is gone. Leaving this set is what made the next status
+            # poll on this cached store answer `revoked` after a Disconnect, so
+            # the user was offered Reconnect instead of Connect (issue #80).
+            self._has_row = False
             await self._delete_row()
             if self._is_local_dev():
                 try:
@@ -944,11 +961,26 @@ class AuthStore:
             # (avoids rewriting the row on every logged-out status poll).
             if self._access or self._refresh or self._static:
                 await self._invalidate()
-            else:
+            elif self._has_row:
+                # A stored link with nothing left in it was rejected, so it is
+                # revoked rather than merely absent. A user who never linked has
+                # nothing to revoke: reporting REVOKED there made the Lab offer
+                # "Reconnect" on a first visit.
                 self._revoked = True
-            return self._logged_out(revoked=True)
+            return self._logged_out(revoked=self._revoked)
         except MCPAuthError:
-            # Transient (network/5xx): keep creds, but report the truth for now.
+            # Transient (network, 5xx, 429): the credentials are kept and nothing
+            # says the grant is dead, so the link is still *linked* — just not
+            # verified right now. Reporting it logged out made the dashboard and
+            # the Lab offer Reconnect and hide Disconnect for a working link
+            # through a brief IND Money outage (issue #80).
+            if self._refresh and not self._revoked:
+                return {
+                    **self._describe(),
+                    "authenticated": True,
+                    "source": "oauth",
+                    "unverified": True,
+                }
             return self._logged_out(revoked=self._revoked)
         return self._describe()
 
@@ -987,14 +1019,18 @@ class AuthStore:
             raise MCPAuthError(f"IND Money token refresh request failed: {exc}")
 
         if resp.status_code != 200:
-            # 4xx = the refresh token itself is bad/revoked -> definitive; the
-            # caller must reconnect. 5xx = server hiccup -> transient, retryable.
-            if _is_invalid_client(resp):
+            # 400/401/403 = the server rejected the grant or the client
+            # (`invalid_grant`, `invalid_client`, …) -> definitive; the caller
+            # must reconnect. Anything else — 5xx, 408, 429, a gateway's 404 —
+            # says nothing about the grant and is transient (issue #80: a brief
+            # IND Money outage must not condemn a link that still works).
+            definitive = resp.status_code in _DEFINITIVE_REFRESH_STATUSES
+            if definitive and _is_invalid_client(resp):
                 # The *client*, not the grant, is what the server rejected —
                 # the stored registration is dead. Forget it so the next login
                 # registers a new one instead of failing the same way forever.
                 await self.forget_client()
-            err_cls = MCPAuthInvalid if 400 <= resp.status_code < 500 else MCPAuthError
+            err_cls = MCPAuthInvalid if definitive else MCPAuthError
             raise err_cls(
                 f"IND Money token refresh failed ({resp.status_code}). "
                 "Re-connect via the Connect button."
