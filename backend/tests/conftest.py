@@ -312,6 +312,8 @@ _ALL_TABLES = (
     "manual_investments",
     "holding_exclusions",
     "allocation_targets",
+    "fund_reference",
+    "fund_nav",
 )
 
 

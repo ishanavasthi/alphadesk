@@ -15,6 +15,14 @@
 // after the snapshot, so the Worker needs 2 of the account's 5 free cron
 // triggers instead of 3. The 23:45 primary never prunes.
 //
+// **The AMFI fund ingest rides on the same 01:00 run (#43).** AMFI publishes
+// NAVAll.txt around 23:00 IST; 01:00 is safely after it, and folding it in
+// keeps the Worker at 2 crons. It runs after the snapshot step **whether or not
+// the snapshot succeeded** (the daily file is a point-in-time snapshot too, so
+// a skipped night is a missing NAV day), and before the prune, because
+// unrecoverable data comes before housekeeping. A failed ingest fails the run
+// with an AMFI-specific message.
+//
 // Everything with a side effect (fetch, sleep, the clock, logging) is injected,
 // so test/run.test.js can drive it on a virtual clock.
 
@@ -38,6 +46,10 @@ export const TRIGGER_TIMEOUT_SECONDS = 170;
 export const TRIGGER_BACKOFF_SECONDS = [15, 30];
 export const PRUNE_TIMEOUT_SECONDS = 120;
 export const PRUNE_MARGIN_SECONDS = 30;
+// The ingest downloads ~2 MB from AMFI (60 s backend timeout) and upserts
+// ~14k schemes; 180 s is generous. Same skip-if-short rule as the prune.
+export const AMFI_TIMEOUT_SECONDS = 180;
+export const AMFI_MARGIN_SECONDS = 30;
 
 const defaultDeps = {
   fetch: (...args) => fetch(...args),
@@ -68,10 +80,66 @@ export async function runScheduled(cron, env, deps = {}) {
         "Nothing was captured; tonight's data depends on the retry.",
     );
   }
-  const summary = await capture(root, secret, d);
-  // Only the 01:00 retry cleans up; the 23:45 primary leaves retention to it.
-  if (cron !== RETRY_CRON) return summary;
-  return { ...summary, cleanup: await cleanup(root, secret, d, startedAt) };
+  // The 23:45 primary only captures; the 01:00 retry also ingests AMFI and prunes.
+  if (cron !== RETRY_CRON) return capture(root, secret, d);
+
+  let summary;
+  let captureError = null;
+  try {
+    summary = await capture(root, secret, d);
+  } catch (err) {
+    captureError = err;
+  }
+  const amfi = await amfiIngest(root, secret, d, startedAt);
+  if (captureError) {
+    if (amfi.error) d.log(`AMFI fund ingest also failed: ${amfi.error}`);
+    throw captureError;
+  }
+  const result = { ...summary, amfi, cleanup: await cleanup(root, secret, d, startedAt) };
+  if (amfi.error) {
+    throw new Error(`AMFI fund ingest failed (the snapshot succeeded): ${amfi.error}`);
+  }
+  return result;
+}
+
+/**
+ * POST /internal/amfi-ingest once, budget permitting. Never throws: returns
+ * `{ skipped }`, `{ skipped: false, result }` or `{ skipped: false, error }`, so
+ * the caller can still report the snapshot's own outcome first.
+ *
+ * The backend answers 502 (`amfi_fetch_failed` / `amfi_file_rejected`) and
+ * writes nothing when AMFI's file is missing, an error page, cut off or nearly
+ * empty, so a non-200 here is a night with no NAVs stored.
+ */
+async function amfiIngest(root, secret, d, startedAt) {
+  const remaining = CRON_WALL_BUDGET_SECONDS - (d.now() - startedAt) / 1000;
+  const needed = AMFI_TIMEOUT_SECONDS + AMFI_MARGIN_SECONDS;
+  if (remaining < needed) {
+    d.log(
+      `AMFI ingest skipped: ${Math.floor(remaining)}s left of the ${CRON_WALL_BUDGET_SECONDS}s cron ` +
+        `budget, need ${needed}s (${AMFI_TIMEOUT_SECONDS}s ingest + ${AMFI_MARGIN_SECONDS}s margin)`,
+    );
+    return { skipped: true, remaining_seconds: Math.floor(remaining) };
+  }
+  const url = `${root}/internal/amfi-ingest`;
+  let status = 0;
+  let body = null;
+  try {
+    const res = await d.fetch(url, {
+      method: "POST",
+      headers: { "x-cron-secret": secret },
+      signal: AbortSignal.timeout(AMFI_TIMEOUT_SECONDS * 1000),
+    });
+    status = res.status;
+    body = await jsonOrNull(res);
+  } catch (err) {
+    d.log(`AMFI ingest: ${err?.message || err}`);
+  }
+  d.log(`AMFI ingest: HTTP ${status}`, JSON.stringify(body));
+  if (status === 200) return { skipped: false, result: body };
+  const detail = typeof body?.detail === "object" ? body.detail : null;
+  const reason = detail?.code ? ` ${detail.code}${detail.message ? `: ${detail.message}` : ""}` : "";
+  return { skipped: false, error: `HTTP ${status}${reason}` };
 }
 
 async function wake(root, d) {
