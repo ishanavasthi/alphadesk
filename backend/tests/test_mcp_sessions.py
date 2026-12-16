@@ -22,6 +22,7 @@ import threading
 import time
 from collections import Counter
 
+import httpx
 import pytest
 import uvicorn
 from mcp.server.fastmcp import FastMCP
@@ -273,3 +274,59 @@ def test_app_shutdown_closes_pooled_sessions(monkeypatch) -> None:
     with TestClient(main.app):
         assert calls == []
     assert calls == [True]
+
+
+async def test_closing_a_session_leaves_no_pending_tools_listing(mcp_url, monkeypatch):
+    """The tools/list prefetch task ends with its session, even if it is still waiting."""
+    started: list[asyncio.Task] = []
+
+    async def stuck_prefetch(client) -> None:
+        started.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mcp_sessions._Session, "_prefetch_tools", staticmethod(stuck_prefetch))
+    await _call("user-a", "token-a")
+    [session] = mcp_sessions._POOL.values()
+    [listing] = started
+    assert not listing.done()
+    mcp_sessions.close_sessions("user-a")
+    await asyncio.wait_for(session.task, timeout=5)
+    assert listing.cancelled()
+    assert session._listing is None
+
+
+async def test_shutdown_leaves_no_pending_tools_listing(mcp_url, monkeypatch):
+    started: list[asyncio.Task] = []
+
+    async def stuck_prefetch(client) -> None:
+        started.append(asyncio.current_task())
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(mcp_sessions._Session, "_prefetch_tools", staticmethod(stuck_prefetch))
+    await _call("user-a", "token-a")
+    await _call("user-b", "token-b")
+    await mcp_sessions.aclose_all()
+    assert len(started) == 2 and all(t.cancelled() for t in started)
+
+
+def test_the_session_client_honours_proxy_env(monkeypatch) -> None:
+    """HTTP(S)_PROXY and NO_PROXY apply to pooled sessions, as to the SDK's default client."""
+    for name in ("ALL_PROXY", "all_proxy", "http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.internal:3128")
+    monkeypatch.setenv("NO_PROXY", "bypass.example")
+
+    async def check() -> None:
+        client = mcp_sessions._client_factory()
+        try:
+            proxied = client._transport_for_url(httpx.URL("https://mcp.indmoney.com/mcp"))
+            direct = client._transport_for_url(httpx.URL("https://bypass.example/mcp"))
+            assert proxied is not client._transport
+            assert proxied._pool._proxy_url.host == b"proxy.internal"
+            assert direct is client._transport
+            # The standalone GET stream is still answered locally.
+            assert (await client.get("https://mcp.indmoney.com/mcp")).status_code == 405
+        finally:
+            await client.aclose()
+
+    asyncio.run(check())

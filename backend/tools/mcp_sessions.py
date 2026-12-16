@@ -74,7 +74,7 @@ def _token_digest(token: Optional[str]) -> str:
     return hashlib.sha256((token or "").encode()).hexdigest()
 
 
-class _NoStandaloneStream(httpx.AsyncBaseTransport):
+class _NoStandaloneStreamClient(httpx.AsyncClient):
     """Answers the client's optional standalone GET stream locally with a 405.
 
     The streamable-HTTP spec lets a client open a GET SSE stream for
@@ -83,18 +83,16 @@ class _NoStandaloneStream(httpx.AsyncBaseTransport):
     server ends that stream normally the SDK reconnects about once a second for
     the session's whole life. A 405 is what a server without the stream answers,
     and the SDK stops after two tries — without any request leaving the process.
+
+    Done in ``send`` rather than with a custom transport: passing ``transport=``
+    makes httpx ignore HTTP(S)_PROXY / ALL_PROXY / NO_PROXY, and this client
+    must route exactly as the SDK's default one does.
     """
 
-    def __init__(self) -> None:
-        self._inner = httpx.AsyncHTTPTransport()
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+    async def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         if request.method == "GET":
             return httpx.Response(405, request=request)
-        return await self._inner.handle_async_request(request)
-
-    async def aclose(self) -> None:
-        await self._inner.aclose()
+        return await super().send(request, **kwargs)
 
 
 def _client_factory(
@@ -102,17 +100,16 @@ def _client_factory(
     timeout: Optional[httpx.Timeout] = None,
     auth: Optional[httpx.Auth] = None,
 ) -> httpx.AsyncClient:
-    """`mcp`'s default client (same redirects and timeouts), minus the GET stream."""
+    """`mcp`'s default client (same redirects, timeouts and env proxies), minus the GET stream."""
     kwargs: dict[str, Any] = {
         "follow_redirects": True,
-        "transport": _NoStandaloneStream(),
         "timeout": timeout if timeout is not None else httpx.Timeout(30, read=300),
     }
     if headers is not None:
         kwargs["headers"] = headers
     if auth is not None:  # pragma: no cover - never passed here
         kwargs["auth"] = auth
-    return httpx.AsyncClient(**kwargs)
+    return _NoStandaloneStreamClient(**kwargs)
 
 
 class _Session:
@@ -157,20 +154,23 @@ class _Session:
                     self._listing = asyncio.create_task(self._prefetch_tools(client))
                     self.client = client
                     self.ready.set()
-                    while not self.evicted:
-                        idle = time.monotonic() - self.last_used
-                        if self.inflight == 0 and (self.retiring or idle >= IDLE_SECONDS):
-                            # Unusable *before* the exit below awaits the DELETE,
-                            # so no call is handed a session that is closing.
-                            self.retiring = True
-                            break
-                        self._wake.clear()
-                        try:
-                            await asyncio.wait_for(
-                                self._wake.wait(), timeout=max(0.05, IDLE_SECONDS - idle)
-                            )
-                        except asyncio.TimeoutError:
-                            pass
+                    try:
+                        while not self.evicted:
+                            idle = time.monotonic() - self.last_used
+                            if self.inflight == 0 and (self.retiring or idle >= IDLE_SECONDS):
+                                # Unusable *before* the exit below awaits the DELETE,
+                                # so no call is handed a session that is closing.
+                                self.retiring = True
+                                break
+                            self._wake.clear()
+                            try:
+                                await asyncio.wait_for(
+                                    self._wake.wait(), timeout=max(0.05, IDLE_SECONDS - idle)
+                                )
+                            except asyncio.TimeoutError:
+                                pass
+                    finally:
+                        await self._stop_listing()
         except asyncio.CancelledError:
             self.error = self.error or ConnectionError("MCP session cancelled")
             raise
@@ -181,6 +181,19 @@ class _Session:
             self.client = None
             self.ready.set()
             _forget(self)
+
+    async def _stop_listing(self) -> None:
+        """Cancel the tools/list prefetch if it is still running, and wait for it.
+
+        It must end inside the `ClientSession` it was sent on; left running it
+        would outlive the session (and, on shutdown, the event loop).
+        """
+        listing, self._listing = self._listing, None
+        if listing is not None and not listing.done():
+            listing.cancel()
+            # `wait` (not `await listing`) so the listing's own cancellation is
+            # not mistaken for this task being cancelled, and vice versa.
+            await asyncio.wait({listing})
 
     @staticmethod
     async def _prefetch_tools(client: ClientSession) -> None:
