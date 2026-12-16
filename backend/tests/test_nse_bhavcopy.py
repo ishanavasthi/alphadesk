@@ -13,6 +13,8 @@ from pathlib import Path
 import pytest
 
 from mcp_servers.nse_bhavcopy.bhavcopy import (
+    MISS_TTL_SECONDS,
+    RECENT_MISS_DAYS,
     BhavcopyService,
     BhavcopyUnavailable,
     SymbolNotFound,
@@ -76,6 +78,19 @@ def test_parse_rejects_an_html_error_page():
         parse_bhavcopy("<html><body>Access denied</body></html>")
 
 
+def test_parse_skips_a_malformed_row_instead_of_failing_the_file(caplog):
+    bad = (
+        "BADDATE, EQ, 2026-12-15, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 5, 0.1, 1, -, -\n"
+        "BADQTY, EQ, 15-Dec-2026, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, inf, 0.1, 1, -, -\n"
+    )
+    with caplog.at_level("WARNING"):
+        rows = parse_bhavcopy(sample_text() + bad)
+    symbols = {row.symbol for row in rows}
+    assert "BADDATE" not in symbols and "BADQTY" not in symbols
+    assert len(rows) == len(parse_bhavcopy(sample_text()))
+    assert "skipped 2 malformed row(s)" in caplog.text
+
+
 def test_change_pct_is_none_without_a_prev_close():
     row = parse_bhavcopy(sample_text(), series="EQ")[0]
     assert row.change_pct is not None
@@ -134,6 +149,59 @@ async def test_missing_days_are_not_refetched():
     with pytest.raises(BhavcopyUnavailable):
         await svc.get_quote("INFY")
     assert len(calls) == first  # every day was remembered as missing
+
+
+async def test_a_recent_miss_is_retried_after_the_ttl():
+    # Today's file is not up yet at 3pm; it is by evening. The miss must not
+    # stick for the rest of the process.
+    published: set[date] = set()
+    calls: list[date] = []
+    now = [0.0]
+    yesterday = sample_text().replace("15-Dec-2026", "14-Dec-2026")
+
+    async def fetch(day: date) -> str | None:
+        calls.append(day)
+        if day == date(2026, 12, 14):
+            return yesterday
+        return sample_text() if day in published else None
+
+    svc = BhavcopyService(fetch=fetch, today=lambda: TRADING_DAY, clock=lambda: now[0])
+    resolved, _ = await svc._day_rows()
+    assert resolved == date(2026, 12, 14)
+    assert calls == [TRADING_DAY, date(2026, 12, 14)]
+
+    # Within the TTL the miss is still trusted.
+    published.add(TRADING_DAY)
+    now[0] = MISS_TTL_SECONDS - 1
+    resolved, _ = await svc._day_rows()
+    assert resolved == date(2026, 12, 14)
+    assert calls.count(TRADING_DAY) == 1
+
+    # After it, today is asked for again and picked up.
+    now[0] = MISS_TTL_SECONDS + 1
+    resolved, _ = await svc._day_rows()
+    assert resolved == TRADING_DAY
+    assert calls.count(TRADING_DAY) == 2
+
+
+async def test_old_misses_stay_cached_past_the_ttl():
+    calls: list[date] = []
+    now = [0.0]
+
+    async def fetch(day: date) -> str | None:
+        calls.append(day)
+        return None
+
+    svc = BhavcopyService(fetch=fetch, today=lambda: TRADING_DAY, clock=lambda: now[0])
+    with pytest.raises(BhavcopyUnavailable):
+        await svc.page()
+    now[0] = MISS_TTL_SECONDS * 10
+    calls.clear()
+    with pytest.raises(BhavcopyUnavailable):
+        await svc.page()
+    # Only the recent days (today .. today - RECENT_MISS_DAYS) are re-asked.
+    assert len(calls) == RECENT_MISS_DAYS + 1
+    assert min(calls) == date(2026, 12, 15 - RECENT_MISS_DAYS)
 
 
 async def test_future_date_is_rejected():

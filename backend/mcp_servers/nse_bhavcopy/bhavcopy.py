@@ -26,11 +26,15 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
+import time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Awaitable, Callable
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -49,6 +53,12 @@ USER_AGENT = (
 # How many calendar days back to look for the last published file. Covers a
 # long weekend plus exchange holidays (the longest NSE closure is ~4 days).
 MAX_LOOKBACK_DAYS = 10
+
+# A 404 for a recent day may only mean "not published yet" (NSE posts the file
+# in the evening), so a miss within this many days of today is remembered for
+# MISS_TTL_SECONDS only. Older misses are weekends/holidays and stay cached.
+RECENT_MISS_DAYS = 3
+MISS_TTL_SECONDS = 15 * 60
 
 Fetch = Callable[[date], Awaitable["str | None"]]
 
@@ -153,7 +163,8 @@ def parse_bhavcopy(text: str, series: str | None = None) -> list[BhavRow]:
 
     wanted = series.strip().upper() if series else None
     rows: list[BhavRow] = []
-    for raw_row in reader:
+    skipped = 0
+    for line_no, raw_row in enumerate(reader, start=2):
         if not raw_row or not any(part.strip() for part in raw_row):
             continue
         symbol = cell(raw_row, "SYMBOL").strip()
@@ -162,8 +173,8 @@ def parse_bhavcopy(text: str, series: str | None = None) -> list[BhavRow]:
             continue
         if wanted is not None and row_series != wanted:
             continue
-        rows.append(
-            BhavRow(
+        try:
+            row = BhavRow(
                 symbol=symbol,
                 series=row_series,
                 traded_on=_row_date(cell(raw_row, "DATE1")),
@@ -180,7 +191,14 @@ def parse_bhavcopy(text: str, series: str | None = None) -> list[BhavRow]:
                 delivery_qty=_integer(cell(raw_row, "DELIV_QTY")),
                 delivery_pct=_number(cell(raw_row, "DELIV_PER")),
             )
-        )
+        except (ValueError, OverflowError) as exc:
+            # One malformed line (bad DATE1, say) must not sink the whole file.
+            skipped += 1
+            logger.warning("bhavcopy: skipping line %d (%s): %s", line_no, symbol, exc)
+            continue
+        rows.append(row)
+    if skipped:
+        logger.warning("bhavcopy: skipped %d malformed row(s), kept %d", skipped, len(rows))
     return rows
 
 
@@ -220,12 +238,29 @@ class BhavcopyService:
         fetch: Fetch | None = None,
         today: Callable[[], date] = ist_today,
         max_lookback: int = MAX_LOOKBACK_DAYS,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._fetch = fetch or fetch_bhavcopy
         self._today = today
         self._max_lookback = max_lookback
         self._cache: dict[date, list[BhavRow]] = {}
-        self._missing: set[date] = set()
+        self._clock = clock
+        # day -> monotonic time the miss was seen
+        self._missing: dict[date, float] = {}
+
+    def _known_missing(self, day: date) -> bool:
+        seen = self._missing.get(day)
+        if seen is None:
+            return False
+        if (self._today() - day).days > RECENT_MISS_DAYS:
+            return True
+        if self._clock() - seen < MISS_TTL_SECONDS:
+            return True
+        del self._missing[day]
+        return False
+
+    def _mark_missing(self, day: date) -> None:
+        self._missing[day] = self._clock()
 
     async def _day_rows(self, requested: date | None = None) -> tuple[date, list[BhavRow]]:
         """Resolve ``requested`` (default: latest) to a day that has a file."""
@@ -238,15 +273,15 @@ class BhavcopyService:
             candidate = target - timedelta(days=offset)
             if candidate in self._cache:
                 return candidate, self._cache[candidate]
-            if candidate in self._missing:
+            if self._known_missing(candidate):
                 continue
             text = await self._fetch(candidate)
             if text is None:
-                self._missing.add(candidate)
+                self._mark_missing(candidate)
                 continue
             rows = parse_bhavcopy(text)
             if not rows:
-                self._missing.add(candidate)
+                self._mark_missing(candidate)
                 continue
             self._cache[candidate] = rows
             # The rows' own DATE1 is authoritative: NSE has answered a

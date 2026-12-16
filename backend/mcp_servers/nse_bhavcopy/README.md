@@ -53,9 +53,11 @@ Dates are `YYYY-MM-DD`; omit for the latest trading day.
   published one and the response says which day it settled on. Any other
   non-200 is an error, not a silent holiday.
 - **One download per day per process** (~400 KB), then every query reads the
-  parsed rows from memory.
+  parsed rows from memory. A missing file within 3 days of today may just not
+  be published yet, so that miss is retried after 15 minutes; older misses
+  (weekends, holidays) are remembered for the life of the process.
 - Every row's own `DATE1` column is authoritative -- the file name is only a
-  request.
+  request. A malformed row is skipped and logged, never fails the whole file.
 - The archive likes a browser `User-Agent`; the server sends one.
 
 ## Tests
