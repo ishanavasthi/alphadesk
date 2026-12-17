@@ -84,7 +84,7 @@ export function DeleteMyDataDialog({ open, onClose }: { open: boolean; onClose: 
             className="mt-1.5 w-full rounded-md border border-border bg-transparent px-3 py-1.5 text-[13px] text-foreground outline-none focus:border-[var(--adp-accent)]"
           />
         </label>
-        {error ? <p className="mt-2 text-[13px] text-red-500">{error}</p> : null}
+        {error ? <p className="mt-2 text-[13px] text-[var(--adp-bad)]">{error}</p> : null}
         <div className="mt-5 flex justify-end gap-2.5">
           <button
             type="button"
@@ -98,7 +98,7 @@ export function DeleteMyDataDialog({ open, onClose }: { open: boolean; onClose: 
             type="button"
             onClick={onDelete}
             disabled={!armed}
-            className="rounded-md bg-red-600 px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+            className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-[var(--adp-accent-ink)] transition hover:brightness-110 disabled:opacity-50"
           >
             {busy ? "Deleting…" : "Delete everything"}
           </button>
