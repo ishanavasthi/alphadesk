@@ -14,10 +14,13 @@ so the tests need no database and no token: a guarded path with the caps set low
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
 from typing import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
+from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from api.main import app
 from api.ratelimit import CLIENT_ERROR_PATH, GUARDED_PATHS, reset_rate_limits
@@ -241,4 +244,88 @@ def test_error_intake_global_cap_trips_across_ips(monkeypatch: pytest.MonkeyPatc
     for i in range(4):
         with TestClient(app, client=(f"203.0.113.{i}", 50000)) as c:
             statuses.append(c.post(CLIENT_ERROR_PATH, json=_REPORT).status_code)
+    assert statuses == [202, 202, 429, 429]
+
+
+# --- behind the Space's proxy (#111 follow-up) -------------------------------
+#
+# Uvicorn rewrites ``scope["client"]`` from X-Forwarded-For *outside* the whole
+# app, so the limiter only sees real client IPs if the deployed start command
+# trusts the proxy. These tests wrap the app in uvicorn's own middleware,
+# configured from the value the Dockerfile actually ships, so a change to the
+# image's trust list is caught here.
+
+_DOCKERFILE = Path(__file__).resolve().parents[2] / "Dockerfile"
+_PROXY = ("10.20.30.40", 50000)  # the proxy hop, on the pod network
+
+
+def _dockerfile_forwarded_allow_ips() -> str:
+    match = re.search(r'^ENV FORWARDED_ALLOW_IPS="([^"]*)"', _DOCKERFILE.read_text(), re.M)
+    assert match, "Dockerfile must set ENV FORWARDED_ALLOW_IPS"
+    return match.group(1)
+
+
+def _behind_proxy(peer: tuple[str, int]) -> TestClient:
+    wrapped = ProxyHeadersMiddleware(app, trusted_hosts=_dockerfile_forwarded_allow_ips())
+    return TestClient(wrapped, client=peer)
+
+
+def test_start_command_passes_the_trust_list_to_uvicorn() -> None:
+    cmd = next(l for l in _DOCKERFILE.read_text().splitlines() if l.startswith("CMD"))
+    assert "--proxy-headers" in cmd
+    assert '--forwarded-allow-ips \\"${FORWARDED_ALLOW_IPS}\\"' in cmd
+    assert "'*'" not in cmd and "=*" not in cmd and " * " not in cmd
+
+
+def test_two_forwarded_clients_get_separate_error_intake_limits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Same proxy peer, different X-Forwarded-For: each caller has its own budget."""
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "2")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
+    with _behind_proxy(_PROXY) as c:
+        noisy = [
+            c.post(
+                CLIENT_ERROR_PATH, json=_REPORT, headers={"X-Forwarded-For": "198.51.100.7"}
+            ).status_code
+            for _ in range(4)
+        ]
+        quiet = c.post(
+            CLIENT_ERROR_PATH, json=_REPORT, headers={"X-Forwarded-For": "203.0.113.9"}
+        ).status_code
+    assert noisy == [202, 202, 429, 429]
+    assert quiet == 202  # not charged for the noisy client
+
+
+def test_a_spoofed_leftmost_forwarded_entry_does_not_buy_a_fresh_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The proxy appends the address it saw; a caller-written prefix is ignored."""
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "2")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
+    with _behind_proxy(_PROXY) as c:
+        statuses = [
+            c.post(
+                CLIENT_ERROR_PATH,
+                json=_REPORT,
+                headers={"X-Forwarded-For": f"192.0.2.{i}, 198.51.100.7"},
+            ).status_code
+            for i in range(4)
+        ]
+    assert statuses == [202, 202, 429, 429]
+
+
+def test_forwarded_header_from_an_untrusted_peer_is_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A direct caller (public address) cannot pick its own identity."""
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_PER_IP_MAX", "2")
+    monkeypatch.setenv("CLIENT_ERROR_RATE_LIMIT_GLOBAL_MAX", "1000")
+    with _behind_proxy(("198.51.100.200", 50000)) as c:
+        statuses = [
+            c.post(
+                CLIENT_ERROR_PATH, json=_REPORT, headers={"X-Forwarded-For": f"192.0.2.{i}"}
+            ).status_code
+            for i in range(4)
+        ]
     assert statuses == [202, 202, 429, 429]

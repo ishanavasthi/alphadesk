@@ -49,9 +49,26 @@ file at every card completion and gate. Newest facts win; keep entries terse.
   && git commit && git push space space-deploy:main` (makes the snapshot tree
   identical to `main`'s). Retiring this would need a `main` history rewrite —
   deliberately not done.
+- **Client IPs behind the Space proxy.** The Dockerfile sets
+  `FORWARDED_ALLOW_IPS` (private/internal ranges, not `*`) and passes it to
+  uvicorn's `--forwarded-allow-ips`, so the rate limiter keys on the real
+  client. Needs a Space rebuild to take effect. Verify after deploy by
+  checking that two different networks do not share a 429 on
+  `/internal/client-error`. If the proxy turns out to reach the container from
+  a public address, set the `FORWARDED_ALLOW_IPS` Space variable (no rebuild)
+  to that address or range; `*` is a last resort because it makes the
+  caller-written leftmost `X-Forwarded-For` entry authoritative.
 - Space: `https://huggingface.co/spaces/heyavasthi/alphadesk`, live at
   `https://heyavasthi-alphadesk.hf.space`. Currently running `space-deploy` @
-  `01a9757` = `main` @ `60b5658` (deployed 2026-11-20): IND Money OAuth
+  `d80770c` = `main` @ `160b020` (deployed 2026-12-17): projection (#106),
+  goals (#110), manual investments (#113), drift alerts (#114), AMFI ingest
+  (#108), error tracking (#111), DB round-trips (#112), latency (#99), NSE
+  bhavcopy MCP (#103), snapshot crons (#95, #102), reconnect (#109), auth
+  prefetch (#105), cold load (#107), sector card (#104), Lab connect (#100),
+  recapture today (#89); migrations 0010–0012 applied to Neon. The
+  `infra/snapshot-cron` Worker is NOT yet redeployed (needs a Cloudflare
+  token with Workers edit), so the nightly AMFI ingest is not scheduled yet.
+  Previous: `01a9757` = `main` @ `60b5658` (deployed 2026-11-20): IND Money OAuth
   `resource` = the MCP URL (#90) — IND's November update rejects the bare
   origin with a 400 "Connection permissions — not valid" page, which broke every
   new Connect. No migration. Previous: `8254d0c` = `main` @ `5125a19`

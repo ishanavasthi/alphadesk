@@ -203,6 +203,34 @@ def test_a_file_ending_on_a_complete_row_without_newline_is_not_truncated() -> N
     assert not parse_nav_all(fixture_text().rstrip("\r\n")).truncated
 
 
+@pytest.mark.parametrize("trailer", [";", ";;", " ;"])
+def test_a_legitimate_trailing_semicolon_is_not_truncation(trailer: str) -> None:
+    # A complete last row (all columns, a parseable date) that merely ends in a
+    # separator is a whole file: the check reads the row's structure, not how
+    # the line ends. The same file must also pass the route's validation.
+    body = fixture_text().rstrip("\r\n") + trailer
+    parsed = parse_nav_all(body)
+    assert not parsed.truncated
+    amfi.validate_nav_file(body, parsed, min_schemes=1)
+
+
+def test_a_cut_right_after_the_nav_separator_is_still_truncation() -> None:
+    # `...;35.5313;` : full field count, a real NAV, but the date is gone.
+    body = fixture_text().rstrip("\r\n")
+    cut = body[: body.rindex(";") + 1]
+    assert cut.endswith("35.5313;")
+    parsed = parse_nav_all(cut)
+    assert parsed.truncated
+    with pytest.raises(NavFileRejected, match="cut off"):
+        amfi.validate_nav_file(cut, parsed, min_schemes=1)
+
+
+def test_a_last_row_with_no_nav_and_no_date_is_not_mistaken_for_a_cut() -> None:
+    # A scheme with nothing to date (`N.A.`, blank date) is a complete row.
+    body = fixture_text().rstrip("\r\n") + "\r\n999999;-;-;Some Wound-Up Fund;;;N.A.;"
+    assert not parse_nav_all(body).truncated
+
+
 @pytest.mark.parametrize(
     ("body", "reason"),
     [

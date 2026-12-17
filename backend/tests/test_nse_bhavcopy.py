@@ -115,14 +115,46 @@ async def test_weekend_and_holidays_fall_back_to_last_trading_day():
     assert calls == [date(2026, 12, 14), date(2026, 12, 13), date(2026, 12, 12), date(2026, 12, 11)]
 
 
-async def test_a_repeated_file_resolves_to_its_row_date():
-    # NSE has answered a Sunday URL with Friday's file: the rows win.
+async def test_a_stale_file_is_skipped_not_stored_under_the_requested_date(caplog):
+    # NSE has answered a Sunday URL with Friday's file (DATE1 = 11-Dec).
+    # It must not be cached as the 13th; the walk continues to the real 11th.
     sunday = date(2026, 12, 13)
     friday_text = sample_text().replace("15-Dec-2026", "11-Dec-2026")
     svc, calls = service(today=date(2026, 12, 14), text=friday_text)
-    resolved, _ = await svc._day_rows(sunday)
+    with caplog.at_level("WARNING", logger="mcp_servers.nse_bhavcopy.bhavcopy"):
+        resolved, rows = await svc._day_rows(sunday)
     assert resolved == date(2026, 12, 11)
-    assert calls == [sunday]  # one download, no walking once a file arrives
+    assert {row.traded_on for row in rows} == {date(2026, 12, 11)}
+    assert calls == [sunday, date(2026, 12, 12), date(2026, 12, 11)]
+    assert sorted(svc._cache) == [date(2026, 12, 11)]  # nothing under the 13th or 12th
+    assert "served the 2026-12-11 session's file at the 2026-12-13 URL" in caplog.text
+
+
+async def test_todays_url_serving_yesterdays_file_does_not_become_today():
+    # Today's file is not out yet and the URL answers with yesterday's.
+    yesterday_text = sample_text().replace("15-Dec-2026", "14-Dec-2026")
+    served: dict[date, str] = {
+        TRADING_DAY: yesterday_text,  # stale: DATE1 is the 14th
+        date(2026, 12, 14): yesterday_text,  # genuine
+    }
+
+    async def fetch(day: date) -> str | None:
+        return served.get(day)
+
+    svc = BhavcopyService(fetch=fetch, today=lambda: TRADING_DAY)
+    quote = await svc.get_quote("INFY")
+    assert quote["date"] == "2026-12-14"
+    assert TRADING_DAY not in svc._cache
+
+
+async def test_only_stale_files_in_the_window_raises():
+    # Every URL re-serves one old session: nothing matches the day it was
+    # asked for except that session itself, which is outside the window.
+    old_text = sample_text().replace("15-Dec-2026", "01-Dec-2026")
+    svc, _ = service(text=old_text)
+    with pytest.raises(BhavcopyUnavailable):
+        await svc.page()
+    assert svc._cache == {}
 
 
 async def test_one_download_per_day_per_process():

@@ -8,6 +8,20 @@ ENV PYTHONUNBUFFERED=1 \
     PORT=7860 \
     HF_HOME=/app/.cache
 
+# Whose X-Forwarded-For uvicorn believes (#111 follow-up). The Space sits behind
+# Hugging Face's proxy, so without this every caller's `scope["client"]` is the
+# proxy's address and the per-IP limit on /internal/client-error (and the IP
+# fallback key on /analyze, /portfolio/overview, /auth/login) is one shared
+# bucket for the whole internet. The proxy's own address is not published and
+# can change, so this trusts private/internal ranges (the proxy hop into the
+# container is on the pod network) instead of `*`: with `*` uvicorn takes the
+# *leftmost* X-Forwarded-For entry, which the caller writes, so anyone could
+# rotate a fake header to dodge the limit. With ranges, uvicorn walks the header
+# from the right and stops at the first address that is not one of ours.
+# If the Space turns out to see a public proxy address, override at runtime with
+# the FORWARDED_ALLOW_IPS Space variable (no rebuild); see docs/STATUS.md.
+ENV FORWARDED_ALLOW_IPS="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7"
+
 WORKDIR /app
 
 COPY requirements.txt ./
@@ -40,4 +54,4 @@ RUN mkdir -p /app/.cache && chmod -R 777 /app
 EXPOSE 7860
 
 # --app-dir backend so `api.main:app`, `graph.*`, `tools.*` import as in dev.
-CMD ["sh", "-c", "uvicorn api.main:app --app-dir backend --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "uvicorn api.main:app --app-dir backend --host 0.0.0.0 --port ${PORT:-7860} --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS}\""]

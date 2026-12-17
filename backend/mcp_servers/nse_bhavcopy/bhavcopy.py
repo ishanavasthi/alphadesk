@@ -15,7 +15,10 @@ Design rules this module keeps:
   file (NSE answers 404), so asking for "today" walks back to the last trading
   day and says which day it settled on.
 - **Every row's own ``DATE1`` is authoritative**, like AMFI's per-row date: the
-  file name is a request, the row is the record.
+  file name is a request, the row is the record. A file whose trade date is not
+  the day it was requested for (NSE re-serving the previous session at a
+  weekend, holiday or not-yet-published URL) is skipped with a warning, never
+  cached under the requested date.
 - **End of day only.** This server never pretends to be a live quote feed.
 
 The network call is injectable (``fetch``) so tests run offline against the
@@ -283,13 +286,26 @@ class BhavcopyService:
             if not rows:
                 self._mark_missing(candidate)
                 continue
-            self._cache[candidate] = rows
             # The rows' own DATE1 is authoritative: NSE has answered a
-            # non-trading day's URL with the previous session's file, so the
-            # date we asked for is only a request -- report the day the data
-            # is actually from.
-            resolved = max(row.traded_on for row in rows)
-            return resolved, rows
+            # non-trading day's URL (and a not-yet-published today) with the
+            # previous session's file, so the date we asked for is only a
+            # request. A file whose trade date is not the requested day is
+            # never stored under that day -- it would make yesterday's prices
+            # read as today's. Skip it and keep walking back; the walk reaches
+            # the file's real day on its own and stores it there.
+            file_date = max(row.traded_on for row in rows)
+            if file_date != candidate:
+                logger.warning(
+                    "bhavcopy: NSE served the %s session's file at the %s URL; "
+                    "skipping it for %s (not stored under the requested date)",
+                    file_date.isoformat(),
+                    candidate.isoformat(),
+                    candidate.isoformat(),
+                )
+                self._mark_missing(candidate)
+                continue
+            self._cache[candidate] = rows
+            return candidate, rows
         raise BhavcopyUnavailable(
             f"no bhavcopy published between {target.isoformat()} and "
             f"{(target - timedelta(days=self._max_lookback)).isoformat()}"
