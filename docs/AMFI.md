@@ -32,8 +32,8 @@ sees the day's file. Re-running is harmless: both writes are upserts.
 **A bad file is a failure, not a day.** Nothing is written and the route
 answers **502** when the download fails or is non-2xx (`amfi_fetch_failed`), or
 the body is an HTML page, has no `Scheme Code;...` header, ends on a cut-off row
-(short field count, a trailing `;`, or a date that does not parse with a
-four-digit year), or lists fewer than `services.amfi.MIN_SCHEMES` (1000)
+(short field count, a NAV with no date, or a date that does not parse with a
+four-digit year; a trailing `;` after a complete row is **not** a cut), or lists fewer than `services.amfi.MIN_SCHEMES` (1000)
 schemes (`amfi_file_rejected`). The Worker run then fails naming the AMFI
 ingest. A header-less six-column body is parsed in tests but refused by the
 route.

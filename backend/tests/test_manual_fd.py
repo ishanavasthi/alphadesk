@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import ast
 import pathlib
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from services import manual_fd
 from services.manual_fd import valuation, value_at, year_fraction
@@ -221,3 +223,33 @@ def test_the_module_contains_no_float_anywhere() -> None:
         if isinstance(node, ast.Name) and node.id == "float":
             offenders.append(f"reference to `float` on line {node.lineno}")
     assert not offenders, offenders
+
+
+@settings(max_examples=200, deadline=None)
+@given(
+    principal=st.decimals(min_value="1", max_value="100000000", places=2),
+    rate_pct=st.decimals(min_value="0.01", max_value="50", places=2),
+    compounding=st.sampled_from(sorted(manual_fd.COMPOUNDING_PERIODS)),
+    start=st.dates(min_value=date(2000, 1, 1), max_value=date(2040, 1, 1)),
+    term_days=st.integers(min_value=1, max_value=3650),
+    offsets=st.tuples(st.integers(-400, 4000), st.integers(-400, 4000)),
+)
+def test_accrual_never_invents_or_loses_money(
+    principal: Decimal,
+    rate_pct: Decimal,
+    compounding: str,
+    start: date,
+    term_days: int,
+    offsets: tuple[int, int],
+) -> None:
+    maturity = start + timedelta(days=term_days)
+    early, late = sorted(start + timedelta(days=d) for d in offsets)
+
+    def at(as_of: date):
+        return valuation(principal, rate_pct, compounding, start, maturity, as_of)
+
+    a, b = at(early), at(late)
+    assert principal <= a.current_value <= b.current_value <= b.maturity_value
+    assert b.accrued_interest == b.current_value - principal
+    if late >= maturity:
+        assert b.current_value == b.maturity_value and b.matured

@@ -57,7 +57,11 @@ Dates are `YYYY-MM-DD`; omit for the latest trading day.
   be published yet, so that miss is retried after 15 minutes; older misses
   (weekends, holidays) are remembered for the life of the process.
 - Every row's own `DATE1` column is authoritative -- the file name is only a
-  request. A malformed row is skipped and logged, never fails the whole file.
+  request. A file whose trade date is not the day it was requested for (NSE
+  re-serving the previous session at a weekend, holiday or not-yet-published
+  URL) is skipped with a warning and never stored under the requested date; the
+  walk back continues to the file's real day. A malformed row is skipped and
+  logged, never fails the whole file.
 - The archive likes a browser `User-Agent`; the server sends one.
 
 ## Tests

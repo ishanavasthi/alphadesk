@@ -1179,3 +1179,42 @@ async def test_recapture_with_no_row_yet_is_an_ordinary_capture(
     assert outcome.status == svc.CAPTURED
     assert outcome.previous_total is None
     assert len(await _days(db_session)) == 1
+
+
+# Files allowed to turn an instant into a calendar date. Each owns a day that is
+# deliberately not the portfolio's attributed IST day.
+_DAY_DERIVERS = {
+    "services/snapshots.py": "owns attributed_day",
+    "services/manual_fd.py": "accrual day, fixed IST",
+    "mcp_servers/nse_bhavcopy/bhavcopy.py": "bhavcopy is published per IST trading day",
+    "agents/portfolio/spend.py": "LLM spend cap resets on the UTC day",
+}
+
+
+def test_calendar_days_come_from_attributed_day() -> None:
+    """Nothing derives a day from server-local or UTC "today".
+
+    A snapshot filed under the wrong day cannot be corrected later, so the rule
+    is enforced here instead of in prose.
+    """
+    import ast
+    import pathlib
+
+    backend = pathlib.Path(__file__).resolve().parent.parent
+    offenders: list[str] = []
+    for path in sorted(backend.rglob("*.py")):
+        rel = path.relative_to(backend).as_posix()
+        if rel.startswith(("tests/", "alembic/")) or rel in _DAY_DERIVERS:
+            continue
+        for node in ast.walk(ast.parse(path.read_text(), filename=rel)):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            attr = node.func.attr
+            is_today = attr == "today"
+            is_naive_now = attr == "now" and not node.args and not node.keywords
+            if is_today or is_naive_now or attr == "date":
+                offenders.append(f"{rel}:{node.lineno} .{attr}()")
+    assert not offenders, (
+        "derive the day with services.snapshots.attributed_day(<aware datetime>) "
+        f"instead of: {offenders}"
+    )

@@ -32,6 +32,7 @@ npm install
 npm run dev        # localhost:3000
 npm run build
 npm test           # vitest (added by S1); `npm run lint` is still unconfigured
+npm run typecheck  # tsc --noEmit; CI runs this and `npm test`
 ```
 
 **Tests:** `pytest` from inside `backend/` (config in `backend/pytest.ini`, suite in `backend/tests/`). The DB tests need a Postgres — one-line Docker container and the full walkthrough are in `docs/TESTING/F1.md`; without one they skip loudly rather than failing. The suite creates and **drops** a `<db>_test` database, so it refuses to inherit a non-loopback `DATABASE_URL`; name a remote target in `TEST_DATABASE_URL` deliberately. `backend/evals/test_cases.py` is a separate, still-unwritten eval stub. **Frontend tests are vitest + jsdom** (`frontend/vitest.config.ts`, suites in `frontend/tests/`), added by S1 as the repo's first frontend runner; `npm run lint` still drops into Next's interactive ESLint setup and is not wired.
@@ -114,3 +115,13 @@ The five canonical roles, each label string equal to its name. See `docs/agents/
 ### Domain docs
 
 Single-context — `CONTEXT.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
+
+## Agent practices
+
+From [All Code Is Slop (Except Mine)](https://www.youtube.com/watch?v=O_zcc6Xl12g). Where they disagree, this file's rules win over pstack.
+
+- A repeated correction becomes a check before it becomes a rule here. Put it in a source-scan test next to the code, with a message that names the fix. Examples: `test_calendar_days_come_from_attributed_day` in `backend/tests/test_snapshots.py`, `frontend/tests/dark-mode.test.ts` for token colours.
+- Write no comments that justify a workaround. Fix the cause, or put the guidance in the check's message.
+- Prove a change with the verify skill, `.agents/skills/verify-alphadesk` (`/verify-alphadesk`), and keep its `features/` map current.
+- Use `/poteto-mode` for non-trivial work.
+- CI (`.github/workflows/ci.yml`) runs `pytest` in `backend/` and `npm run typecheck` plus `npm test` in `frontend/`; run the same before handing back.

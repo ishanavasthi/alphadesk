@@ -587,21 +587,46 @@ def parse_nav_all(text: str) -> ParsedNavFile:
         )
 
     if last_row_fields is not None and columns is not None:
-        date_index = columns.get("date")
-        date_cell = (
-            last_row_fields[date_index]
-            if date_index is not None and date_index < len(last_row_fields)
-            else None
-        )
-        # A cut exactly after a `;` leaves a full field count and an empty
-        # date; the last row ending on its separator is treated as cut too.
-        parsed.truncated = (
-            len(last_row_fields) < header_fields
-            or last_row_fields[-1] == ""
-            or (_blank_to_none(date_cell) is not None and parse_amfi_date(date_cell) is None)
-        )
+        parsed.truncated = _last_row_is_incomplete(last_row_fields, columns, header_fields)
 
     return parsed
+
+
+def _last_row_is_incomplete(
+    fields: list[str], columns: dict[str, int], header_fields: int
+) -> bool:
+    """Whether the file's last data row is a stub of a row rather than a row.
+
+    Judged on the row's *structure*, never on how the line ends. A trailing
+    `;` after a complete row is only an extra empty field and says nothing
+    about the download (a legitimate file may carry one), so it is ignored. A
+    cut shows up as one of three things:
+
+    - fewer fields than the header declares (the cut fell before the last
+      separator);
+    - a NAV but no date (the cut fell right after the separator that precedes
+      the date, which leaves a full field count and an empty date);
+    - a date that is there but does not parse (the cut fell inside it, so
+      `25-May-201` must not read as a year).
+
+    A blank date next to no NAV (`N.A.`) is not flagged: that is a scheme with
+    nothing to date, not a cut.
+    """
+    if len(fields) < header_fields:
+        return True
+
+    def cell(name: str) -> Optional[str]:
+        index = columns.get(name)
+        if index is None or index >= len(fields):
+            return None
+        return _blank_to_none(fields[index])
+
+    if "date" not in columns:
+        return False
+    date_cell = cell("date")
+    if date_cell is not None:
+        return parse_amfi_date(date_cell) is None
+    return _parse_nav(cell("nav")) is not None
 
 
 class NavFileRejected(ValueError):
