@@ -23,6 +23,7 @@ function bar(captureState: CaptureState) {
       linkHealth="linked"
       demo={false}
       onRefresh={() => {}}
+      onReconnect={() => {}}
       refreshing={false}
       cooldown={0}
       onCapture={() => {}}
@@ -36,6 +37,7 @@ const CASES: Array<[CaptureState, string]> = [
   ["busy", "Capturing…"],
   ["done", "Captured"],
   ["existing", "Already captured today"],
+  ["replaced", "Snapshot replaced"],
   ["in_flight", "Capturing in background…"],
   ["failed", "Capture failed"],
 ];

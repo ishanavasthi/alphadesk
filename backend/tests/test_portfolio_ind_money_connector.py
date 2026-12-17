@@ -146,6 +146,24 @@ async def test_snapshot_carries_all_four_breakdowns():
 
 
 @pytest.mark.asyncio
+async def test_an_empty_sector_aggregate_is_carried_as_empty_not_invented():
+    """§2.1: the snapshot's `sector` array is mapped as-is.
+
+    The source can report no whole-portfolio sector rows while the
+    per-asset-type breakdown tool (a different call) has plenty (issue #79).
+    The connector's job is to carry that emptiness honestly: not an error, and
+    never a composition the source did not send.
+    """
+    payload = load("networth_snapshot.json")
+    payload["sector"] = []
+    snapshot = await connector(one_shot(payload)).fetch_snapshot(USER)
+    assert snapshot.by_sector == []
+    # One empty aggregate is not a failed snapshot: everything else is intact.
+    assert snapshot.by_asset_type
+    assert snapshot.net_worth > 0
+
+
+@pytest.mark.asyncio
 async def test_the_unenumerable_bucket_survives_as_unknown():
     """Q3: the snapshot reports a bucket the holdings enum does not accept. It
     must land in the totals, tagged UNKNOWN, with its original string intact."""
@@ -637,7 +655,22 @@ async def test_a_transient_auth_failure_is_not_reported_as_revoked():
         transport=FixtureTransport(), clock=lambda: NOW, sleep=Sleeper(),
         auth_status=flaky,
     )
-    assert await c.link_health(USER) is LinkHealth.NEEDS_RELINK
+    # Not a dead link either: NEEDS_RELINK would offer Reconnect and hide
+    # Disconnect for a grant that still works (issue #80).
+    assert await c.link_health(USER) is LinkHealth.EXPIRING
+
+
+@pytest.mark.asyncio
+async def test_an_unverified_link_is_not_a_dead_link():
+    """`status_verified` holds the credentials through a transient refresh
+    failure and says so with `unverified` (issue #80)."""
+    c = IndMoneyConnector(
+        transport=FixtureTransport(), clock=lambda: NOW, sleep=Sleeper(),
+        auth_status=_status(
+            authenticated=True, expires_in_sec=-30, unverified=True, revoked=False
+        ),
+    )
+    assert await c.link_health(USER) is LinkHealth.EXPIRING
 
 
 # --------------------------------------------------------------------------
@@ -900,3 +933,196 @@ async def test_the_holdings_sum_does_not_equal_the_snapshot_total():
     assert rows
     assert sum_holdings_value(rows) != snapshot.gross_value
     assert sum_holdings_value(rows) != snapshot.net_worth
+
+
+# --------------------------------------------------------------------------
+# Shared reads (latency + rate-limit budget): one cold dashboard open used to
+# ask the source the same questions up to three times within seconds — the
+# dashboard routes, the AI overview and the opportunistic capture each re-read
+# the snapshot and every bucket. These pin that a reading is shared, that it is
+# never passed off as fresher than it is, and that a deliberate re-read and a
+# failure are never served from it.
+# --------------------------------------------------------------------------
+import asyncio  # noqa: E402
+
+from portfolio.connectors import fresh_reads  # noqa: E402
+from portfolio.connectors import ind_money as ind_money_connector  # noqa: E402
+
+
+class SlowTransport(FixtureTransport):
+    """A fixture transport whose calls stay in flight until released."""
+
+    def __init__(self, queue=None) -> None:
+        super().__init__(queue)
+        self.release = asyncio.Event()
+
+    async def __call__(self, tool, arguments=None):
+        self.calls.append((tool, dict(arguments or {})))
+        await self.release.wait()
+        if self.queue:
+            return self.queue.pop(0)
+        return self.route(tool, dict(arguments or {}))
+
+
+def _ticking_clock():
+    ticks = iter(datetime(2026, 8, 15, 6, 30, s, tzinfo=timezone.utc) for s in range(60))
+    return lambda: next(ticks)
+
+
+async def test_concurrent_identical_reads_make_one_source_call():
+    transport = SlowTransport()
+    c = connector(transport)
+    pending = asyncio.gather(
+        c.fetch_snapshot(USER),
+        c.fetch_snapshot(USER),
+        c.fetch_holdings(USER, AssetType.MF),
+        c.fetch_holdings(USER, AssetType.MF),
+        c.fetch_sips(USER),
+        c.fetch_sips(USER),
+    )
+    await asyncio.sleep(0)
+    transport.release.set()
+    snap_a, snap_b, mf_a, mf_b, sips_a, sips_b = await pending
+    tools = sorted(tool for tool, _ in transport.calls)
+    assert tools == ["indian_stocks_sips", "mf_sips", "networth_holdings", "networth_snapshot"]
+    assert snap_a == snap_b and mf_a == mf_b and sips_a == sips_b
+
+
+async def test_a_recent_read_is_shared_with_the_time_it_was_actually_read():
+    transport = FixtureTransport()
+    c = IndMoneyConnector(
+        transport=transport, clock=_ticking_clock(), sleep=Sleeper(),
+        auth_status=_status(authenticated=True, expires_in_sec=3000),
+    )
+    first = await c.fetch_snapshot(USER)
+    second = await c.fetch_snapshot(USER)
+    assert len(transport.calls) == 1
+    # Never claims to be fresher than the reading it is.
+    assert second.as_of == first.as_of
+    assert second.net_worth == first.net_worth
+
+
+async def test_a_shared_read_expires(monkeypatch):
+    transport = FixtureTransport()
+    c = connector(transport)
+    now = [1000.0]
+    monkeypatch.setattr(ind_money_connector.time, "monotonic", lambda: now[0])
+    await c.fetch_holdings(USER, AssetType.MF)
+    now[0] += ind_money_connector.SHARED_READ_SECONDS + 0.1
+    await c.fetch_holdings(USER, AssetType.MF)
+    assert [tool for tool, _ in transport.calls] == ["networth_holdings", "networth_holdings"]
+
+
+async def test_different_questions_are_never_shared():
+    transport = FixtureTransport()
+    c = connector(transport)
+    await c.fetch_holdings(USER, AssetType.MF)
+    await c.fetch_holdings(USER, AssetType.US_STOCK)
+    assert [args for _, args in transport.calls] == [
+        {"asset_type": "MF"}, {"asset_type": "US_STOCK"},
+    ]
+
+
+async def test_a_deliberate_re_read_always_reaches_the_source():
+    """Refresh (`?fresh=1`) and Regenerate (`?force=1`) must re-read."""
+    transport = FixtureTransport()
+    c = connector(transport)
+    await c.fetch_snapshot(USER)
+    with fresh_reads():
+        await c.fetch_snapshot(USER)
+        await c.fetch_snapshot(USER)
+    assert len(transport.calls) == 3
+    # ...and an ordinary read afterwards shares the newest reading.
+    await c.fetch_snapshot(USER)
+    assert len(transport.calls) == 3
+
+
+async def test_an_ordinary_read_in_flight_is_not_joined_by_a_re_read():
+    transport = SlowTransport()
+    c = connector(transport)
+    ordinary = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    with fresh_reads():
+        forced = asyncio.ensure_future(c.fetch_snapshot(USER))
+        await asyncio.sleep(0)
+    transport.release.set()
+    await asyncio.gather(ordinary, forced)
+    assert len(transport.calls) == 2
+
+
+async def test_a_cancelled_leader_does_not_cancel_the_callers_that_joined_it():
+    """A request that goes away (client disconnect) must not take a joined read with it."""
+    transport = SlowTransport()
+    c = connector(transport)
+    leader = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    leader.cancel()
+    await asyncio.sleep(0)
+    transport.release.set()
+    snapshot = await asyncio.wait_for(joined, 5)
+    assert snapshot.net_worth is not None
+    assert leader.cancelled()
+    # The joined caller read on its own once the leader was gone.
+    assert len(transport.calls) == 2
+
+
+async def test_cancelling_a_joined_caller_still_cancels_it():
+    transport = SlowTransport()
+    c = connector(transport)
+    leader = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined = asyncio.ensure_future(c.fetch_snapshot(USER))
+    await asyncio.sleep(0)
+    joined.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await joined
+    transport.release.set()
+    assert (await leader).net_worth is not None
+    assert len(transport.calls) == 1
+
+
+async def test_a_throttle_is_never_shared_after_the_fact():
+    """§2.5: a throttle body is a passing condition; sharing it would make it sticky."""
+    throttle = load("rate_limit_error__tool_scope.json")
+    transport = FixtureTransport(queue=[throttle])
+    c = connector(transport, max_retries=0)
+    with pytest.raises(RateLimited):
+        await c.fetch_snapshot(USER)
+    snapshot = await c.fetch_snapshot(USER)  # a new call, which now succeeds
+    assert snapshot.net_worth is not None
+    assert len(transport.calls) == 2
+
+
+async def test_a_failure_is_never_shared_after_the_fact():
+    calls = []
+
+    async def flaky(tool, arguments=None):
+        calls.append(tool)
+        if len(calls) == 1:
+            raise ConnectionError("network down")
+        return FixtureTransport().route(tool, dict(arguments or {}))
+
+    c = connector(flaky)
+    with pytest.raises(SourceUnavailable):
+        await c.fetch_snapshot(USER)
+    await c.fetch_snapshot(USER)
+    assert len(calls) == 2
+
+
+async def test_callers_of_a_shared_read_cannot_corrupt_each_other():
+    c = connector(FixtureTransport())
+    first = await c.fetch_snapshot(USER)
+    first.raw["total_networth"] = "tampered"
+    second = await c.fetch_snapshot(USER)
+    assert second.raw["total_networth"] != "tampered"
+
+
+async def test_allocation_is_not_shared():
+    """User-driven drill-downs stay one call each; the route caches them per day."""
+    transport = FixtureTransport()
+    c = connector(transport)
+    await c.fetch_allocation(USER, AssetType.MF, BreakdownBy.SECTOR)
+    await c.fetch_allocation(USER, AssetType.MF, BreakdownBy.SECTOR)
+    assert len(transport.calls) == 2

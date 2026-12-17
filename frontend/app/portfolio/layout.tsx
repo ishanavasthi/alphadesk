@@ -1,5 +1,8 @@
 import type { Metadata } from "next";
 import type { ReactNode } from "react";
+import { preconnect } from "react-dom";
+
+import { API_BASE } from "@/lib/api";
 
 import { PortfolioProvider } from "@/components/portfolio/PortfolioProvider";
 import { ThemeBootstrap } from "@/components/shell/ThemeBootstrap";
@@ -37,6 +40,12 @@ export const metadata: Metadata = {
  * render here in place of the whole surface whichever URL was hit first.
  */
 export default function PortfolioLayout({ children }: { children: ReactNode }) {
+  // Open the connection to the backend while the page's scripts and Clerk are
+  // still loading: from India the backend (us-east-1) costs ~480 ms of TCP + TLS
+  // before its first byte, which otherwise lands in front of the first read.
+  // `anonymous` matches how `lib/api.ts` fetches (no cookies), so the browser
+  // reuses this exact connection. A hint only: no request, no credentials.
+  preconnect(API_BASE, { crossOrigin: "anonymous" });
   return (
     // `id` is how `ThemeBootstrap` and `ThemeToggle` reach this element: both
     // run outside React, before and after hydration respectively.

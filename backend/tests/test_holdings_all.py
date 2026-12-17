@@ -164,3 +164,83 @@ async def test_second_walk_is_free_and_fresh_re_reads(db_env, monkeypatch) -> No
         assert connector.snapshot_calls == 1
         client.get("/portfolio/holdings/all?fresh=1")
         assert connector.holdings_calls > walked  # bypass re-reads the source
+
+
+async def test_a_stale_summary_still_names_the_buckets(db_env, monkeypatch) -> None:
+    """Back after an hour: the bucket list comes from the summary being shown.
+
+    Inside the stale-while-revalidate window `/summary` serves the stale row,
+    and the dashboard maps the batch onto that row's buckets — so the batch
+    enumerates from it too, instead of waiting on a snapshot read first.
+    Past the window it reads the snapshot, as before.
+    """
+    from sqlalchemy import text
+
+    from db.models import User
+
+    import api.routes.portfolio as routes
+
+    monkeypatch.setattr(routes, "schedule_capture_if_missing", lambda *a, **k: None)
+    async with db_env() as session:
+        session.add(User(id="local"))
+        await session.commit()
+
+    async def age(hours: float) -> None:
+        async with db_env() as session:
+            await session.execute(
+                text("UPDATE portfolio_cache SET fetched_at = now() - make_interval(secs => :s)"),
+                {"s": hours * 3600},
+            )
+            await session.commit()
+
+    connector = _Counting()
+    for client in _client(connector):
+        assert client.get("/portfolio/summary").status_code == 200
+        await age(1)  # stale, inside the 6 h window
+        body = client.get("/portfolio/holdings/all").json()
+        assert len(body["buckets"]) == 7
+        assert connector.snapshot_calls == 1  # no snapshot read in front
+        await age(7)  # past the window: a reader there waits for a real read
+        client.get("/portfolio/holdings/all")
+        assert connector.snapshot_calls == 2
+
+
+# --------------------------------------------------------------------------- #
+# A whole cold dashboard open asks the source each question once
+# --------------------------------------------------------------------------- #
+def test_a_cold_open_reads_each_question_from_the_source_once(monkeypatch):
+    """Summary, the holdings batch and the AI overview share one reading.
+
+    Before, the overview re-read the snapshot and every bucket the dashboard
+    had just read (and the opportunistic capture did it a third time), so a
+    cold open spent 3 x (1 snapshot + N holdings) calls — past IND Money's
+    15/min per-tool limit on a 6-bucket portfolio — and paid every one of those
+    ~200 ms round trips again. Fails if any route goes back to re-reading.
+    """
+    from collections import Counter
+
+    from api.routes import overview as overview_route
+    from portfolio.connectors import IndMoneyConnector
+    from tests.ind_money_transport import FixtureTransport
+
+    async def linked() -> dict:
+        return {"authenticated": True, "expires_in_sec": 3000}
+
+    transport = FixtureTransport()
+    connector = IndMoneyConnector(transport=transport, auth_status=linked)
+    monkeypatch.setattr(overview_route, "_llm_configured", lambda: False)
+    for client in _client(connector):
+        assert client.get("/portfolio/summary").status_code == 200
+        batch = client.get("/portfolio/holdings/all").json()["buckets"]
+        overview = client.post("/portfolio/overview")
+        assert overview.status_code == 200
+    listable = [b["asset_type"] for b in batch if b["status"] != "unsupported"]
+    calls = Counter(tool for tool, _ in transport.calls)
+    assert calls == Counter(
+        {
+            "networth_snapshot": 1,
+            "networth_holdings": len(listable),
+            "mf_sips": 1,
+            "indian_stocks_sips": 1,
+        }
+    )

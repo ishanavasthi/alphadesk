@@ -21,7 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Badge, Button, Card, CardHead, EmptyCallout } from "@/components/ui/adp";
-import { inr, inrSigned, num, pct } from "@/components/portfolio/format";
+import { formatDay, inr, inrSigned, num, pct } from "@/components/portfolio/format";
 import { useAmountsHidden } from "@/components/portfolio/privacy";
 import { usePortfolio } from "@/components/portfolio/PortfolioProvider";
 
@@ -124,16 +124,8 @@ export function validateFd(draft: FdDraft): FdErrors {
   return errors;
 }
 
-/** `2027-03-14` → `14 Mar 2027`, without going through a timezone. */
-export function formatDay(iso: string): string {
-  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
-  if (!match) return iso;
-  const months = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-  ];
-  return `${Number(match[3])} ${months[Number(match[2]) - 1]} ${match[1]}`;
-}
+/** Kept exported here for the card's own tests; the implementation is shared. */
+export { formatDay };
 
 /** The terms of an existing row, back in form shape. */
 function draftOf(fd: ManualFd): FdDraft {

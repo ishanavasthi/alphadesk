@@ -19,6 +19,7 @@ on via env (LANGCHAIN_TRACING_V2); it is never disabled here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import html
 import json
 import os
@@ -39,18 +40,31 @@ from pydantic import BaseModel, Field
 if os.environ.get("ALPHADESK_TESTING") != "1":
     load_dotenv()
 
+# Third-party error tracking (issue #62). Initialised BEFORE the FastAPI app is
+# constructed so Sentry's Starlette/FastAPI integration wraps it, and a strict
+# no-op when SENTRY_DSN is unset. Every event passes the privacy scrubber in
+# `observability.py` before it leaves the process; see that module.
+from observability import init_sentry  # noqa: E402
+
+init_sentry()
+
 from sqlalchemy import delete as sa_delete  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 from sqlalchemy.dialects.postgresql import insert as pg_insert  # noqa: E402
 from sqlalchemy.ext.asyncio import AsyncSession  # noqa: E402
 
 from api.routes.account import router as account_router  # noqa: E402
+from api.routes.goals import router as goals_router  # noqa: E402
+from api.routes.client_errors import router as client_errors_router  # noqa: E402
 from api.routes.internal import router as internal_router  # noqa: E402
 from api.routes.manual_fd import router as manual_fd_router  # noqa: E402
+from api.routes.manual_investment import router as manual_investment_router  # noqa: E402
 from api.routes.exclusions import router as exclusions_router  # noqa: E402
+from api.routes.allocation_targets import router as allocation_targets_router  # noqa: E402
 from api.routes.overview import router as overview_router  # noqa: E402
 from api.routes.portfolio import evict_connector  # noqa: E402
 from api.routes.portfolio import router as portfolio_router  # noqa: E402
+from api.routes.projection import router as projection_router  # noqa: E402
 from db.models import BrokerLink, Watchlist, utcnow  # noqa: E402
 from graph.graph import alphaDesk_graph, resume_after_approval  # noqa: E402
 from graph.state import PortfolioState  # noqa: E402
@@ -83,7 +97,24 @@ AUTH_REDIRECT_URI = os.environ.get(
     "IND_MONEY_AUTH_REDIRECT", "http://127.0.0.1:8000/auth/callback"
 )
 
-app = FastAPI(title="AlphaDesk", version="0.1.0")
+@contextlib.asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    yield
+    # Pooled IND Money MCP sessions (`tools/mcp_sessions.py`) each hold an open
+    # connection and a server-side session. Close them on shutdown so a redeploy
+    # ends them with a DELETE rather than leaving them to the server's timeout.
+    # The shared OAuth HTTP client (`tools/ind_money_auth.py`) keeps a
+    # connection pool open; close it too, even if the sessions above fail to.
+    from tools.ind_money_auth import aclose_http_client
+    from tools.mcp_sessions import aclose_all
+
+    try:
+        await aclose_all()
+    finally:
+        await aclose_http_client()
+
+
+app = FastAPI(title="AlphaDesk", version="0.1.0", lifespan=_lifespan)
 
 # CORS origins. Local dev (localhost / 127.0.0.1 any port) is always allowed.
 # In production set CORS_ALLOW_ORIGINS to the deployed frontend origin(s),
@@ -129,12 +160,29 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Every dashboard read carries `Authorization`, so each distinct URL costs a
+    # preflight — a full India<->us-east-1 round trip (~230 ms) before the real
+    # request. The default lets the browser reuse that answer for 10 minutes;
+    # 2 h is Chromium's ceiling (Firefox allows 24 h). The real responses still
+    # carry their own CORS headers, which the browser checks every time.
+    max_age=7200,
 )
 
 # Read-only portfolio routes for the D1 dashboard (card D1). Every route is
 # per-user and JWT-gated (`portfolio_identity`); the interim C0 admin path was
 # removed at card L1. See `api/routes/portfolio.py`.
 app.include_router(portfolio_router)
+
+# POST /portfolio/projection (issue #57): scenario arithmetic on the user's own
+# assumptions. Same identity as the rest of /portfolio/*, but it reads no source
+# and no database — the corpus comes in the body and the series goes out.
+app.include_router(projection_router)
+
+# POST /portfolio/goal (issue #58): a target, a year and an optional monthly
+# contribution, measured against the latest snapshot total. Same identity as
+# the rest of /portfolio/*; reuses the projection walk for its arithmetic and
+# degrades to `unknown` (never a 500) with no database or no history.
+app.include_router(goals_router)
 
 # The AI overview panel (card A1): POST /portfolio/overview streams the narrative
 # the multi-agent graph writes over Python-computed metrics. Same identity and
@@ -148,17 +196,34 @@ app.include_router(overview_router)
 # account. See `api/routes/internal.py`.
 app.include_router(internal_router)
 
+# POST /internal/client-error — the browser's crash reports (issue #62).
+# Deliberately NOT behind CRON_SECRET (a browser cannot hold one), and it reads
+# nothing: it is rate-limited, body-capped and schema-validated, and forwards to
+# Sentry only after re-scrubbing server-side. See `api/routes/client_errors.py`.
+app.include_router(client_errors_router)
+
 # /portfolio/fds — manually entered fixed deposits (card B10). Same identity and
 # serialization as the rest of `/portfolio/*`, but the writes refuse (503) rather
 # than fall back to memory: a deposit the user typed in is durable data or an
 # error. See `api/routes/manual_fd.py`.
 app.include_router(manual_fd_router)
 
+# /portfolio/manual-investments — the other user-supplied holdings (issue #55):
+# gold, unlisted equity, property, EPF elsewhere… whose value only the user can
+# state. Same posture as /portfolio/fds: durable or 503, 404 not 403.
+app.include_router(manual_investment_router)
+
 # /portfolio/exclusions — holdings the user leaves out of every figure (#65's
 # misreported FDs). Identity only; applied at read time to history, movers and
 # the overview, and by the dashboard to the live totals. Same write posture as
 # /portfolio/fds. See `api/routes/exclusions.py`.
 app.include_router(exclusions_router)
+
+# /portfolio/targets + /portfolio/drift — the user's target allocation and how
+# far the latest captured day has drifted from it (issue #59). Reads degrade
+# with a note, the write refuses (503) without a database, and a partial day is
+# never alerted on. See `api/routes/allocation_targets.py`.
+app.include_router(allocation_targets_router)
 
 # DELETE /account — the DPDP "delete my data" surface (card L1): revoke the
 # broker token upstream first, then cascade-delete the user and every row they
@@ -637,15 +702,21 @@ async def auth_status_endpoint(
 @app.post("/auth/login")
 async def auth_login_endpoint(
     user_id: str = Depends(_link_identity),
+    session: Optional[AsyncSession] = Depends(optional_session),
 ) -> Dict[str, str]:
     """Begin an OAuth login for the signed-in user; returns the URL to open.
 
     The `state` this mints is written to `oauth_pending` bound to ``user_id``
     before the URL is handed out, so the callback can establish the owner
     without trusting anything the returning browser carries.
+
+    ``session`` is the request's own dependency session (the same object
+    `_link_identity` already used, since FastAPI caches a dependency within a
+    request). Threaded into `begin_login` so the store hydration and the
+    pending-row write share one connection and transaction (issue #93).
     """
     try:
-        url = await begin_login(user_id, AUTH_REDIRECT_URI)
+        url = await begin_login(user_id, AUTH_REDIRECT_URI, session=session)
     except MCPAuthError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return {"authorization_url": url}
@@ -655,8 +726,17 @@ async def auth_login_endpoint(
 async def auth_logout_endpoint(
     user_id: str = Depends(_link_identity),
 ) -> Dict[str, object]:
-    """Unlink IND Money for the signed-in user: revoke upstream, then delete."""
-    return await logout(user_id)
+    """Unlink IND Money for the signed-in user: revoke upstream, then delete.
+
+    Drops the caller's cached connector and `AuthStore` like `/auth/unlink`
+    does: the connector remembers a revocation, and a cached store that still
+    believes in its deleted row is what made the next `/auth/status` answer
+    `revoked` (Reconnect) instead of not-linked (Connect) — issue #80.
+    """
+    result = await logout(user_id)
+    evict_connector(user_id)
+    forget_auth_store(user_id)
+    return result
 
 
 async def _has_broker_link(session: Optional[AsyncSession], user_id: str) -> bool:

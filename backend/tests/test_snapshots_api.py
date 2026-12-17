@@ -27,7 +27,7 @@ from api.routes.internal import CRON_SECRET_ENV, CRON_SECRET_HEADER
 from api.routes.portfolio import connector_factory, connector_for_request
 from db.session import async_session
 from portfolio.connectors import StubConnector
-from portfolio.errors import NotLinked
+from portfolio.errors import NotLinked, SourceUnavailable
 from portfolio.models import LinkHealth, PortfolioSnapshot
 from services import manual_fd, snapshots as svc
 
@@ -39,6 +39,16 @@ ADMIN_AUTH = {"x-alphadesk-admin-secret": ADMIN_SECRET}
 INTERNAL_ROUTES = ("/internal/snapshot", "/internal/prune")
 
 PRIMARY_RUN = datetime(2026, 8, 16, 18, 15, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read history as of the fixture's capture night, not the real clock.
+
+    The captures are dated PRIMARY_RUN; once the real date moves more than the
+    90-day window past it, an unpinned read finds nothing.
+    """
+    monkeypatch.setattr(svc, "_now_utc", lambda: PRIMARY_RUN + timedelta(hours=1))
 
 
 @pytest.fixture(autouse=True)
@@ -281,7 +291,7 @@ async def test_internal_snapshot_reports_errors_without_failing_the_request(
 
 
 async def test_history_returns_the_captured_points(
-    api: Any, monkeypatch: pytest.MonkeyPatch
+    api: Any, monkeypatch: pytest.MonkeyPatch, frozen_clock: None
 ) -> None:
     client, maker, connector = api
     for offset in (2, 1, 0):
@@ -300,7 +310,7 @@ async def test_history_returns_the_captured_points(
 
 
 async def test_history_prices_manual_deposits_retroactively(
-    api: Any, monkeypatch: pytest.MonkeyPatch
+    api: Any, monkeypatch: pytest.MonkeyPatch, frozen_clock: None
 ) -> None:
     """The B10 follow-up: a deposit entered today lifts *yesterday's* point too.
 
@@ -369,13 +379,15 @@ async def test_capture_button_is_gated_and_idempotent(
         assert len(await svc.history_points(session, "local", days=90)) == 1
 
 
-async def test_prune_route_reports_what_it_deleted(api: Any) -> None:
+async def test_prune_route_reports_what_it_deleted(api: Any, frozen_clock: None) -> None:
     client, maker, connector = api
     await _capture_via_service(maker, connector, PRIMARY_RUN)
 
     async with maker() as session:
         await session.execute(
-            text("UPDATE snapshot_raw SET captured_at = now() - interval '200 days'")
+            text("UPDATE snapshot_raw SET captured_at = :old").bindparams(
+                old=PRIMARY_RUN - timedelta(days=200)
+            )
         )
         await session.commit()
 
@@ -387,3 +399,47 @@ async def test_prune_route_reports_what_it_deleted(api: Any) -> None:
     # The history itself is untouched — only the forensic copies went.
     async with maker() as session:
         assert len(await svc.history_points(session, "local", days=90)) == 1
+
+
+async def test_capture_button_offers_and_performs_a_recapture(
+    api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, maker, connector = api
+    monkeypatch.setenv("ALPHADESK_SINGLE_TENANT", "1")
+
+    first = await client.post("/portfolio/capture")
+    assert first.json()["status"] == svc.CAPTURED
+
+    again = await client.post("/portfolio/capture")
+    body = again.json()
+    assert body["status"] == svc.ALREADY_CAPTURED
+    assert body["existing"]["total_value"]
+    assert body["existing"]["captured_at"]
+    assert body["replaced"] is None
+
+    replaced = await client.post("/portfolio/capture?replace=1")
+    body = replaced.json()
+    assert body["status"] == svc.RECAPTURED
+    assert body["replaced"]["total_value"]
+    assert body["existing"] is None
+    async with maker() as session:
+        assert len(await svc.history_points(session, "local", days=90)) == 1
+
+
+async def test_a_failed_recapture_says_so_and_keeps_the_reading(
+    api: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, maker, connector = api
+    monkeypatch.setenv("ALPHADESK_SINGLE_TENANT", "1")
+    await client.post("/portfolio/capture")
+    async with maker() as session:
+        before = [p.total_value for p in await svc.history_points(session, "local", days=90)]
+
+    connector._snapshot_error = SourceUnavailable("down")
+    body = (await client.post("/portfolio/capture?replace=1")).json()
+    assert body["status"] == svc.FAILED
+    assert body["existing"]["total_value"]
+
+    async with maker() as session:
+        after = [p.total_value for p in await svc.history_points(session, "local", days=90)]
+    assert after == before

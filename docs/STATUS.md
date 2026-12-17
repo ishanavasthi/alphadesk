@@ -34,6 +34,7 @@ file at every card completion and gate. Newest facts win; keep entries terse.
 | --- | --- | --- |
 | B8 top movers | ✅ **done 2026-08-20** | Merged via PR #67 (issue #66). `GET /portfolio/movers` over captured snapshots (price-basis ranking, balance rows as flows, opened/closed never ±100%, window snapping, `buckets_failed` exclusion), `snapshot_holdings.name` (migration 0007), Top movers card on `/portfolio`. Docs: `docs/SPECS/B8.md`, `docs/TESTING/B8.md`. |
 | B10 manual FDs | ✅ **done + deployed 2026-08-21** | Merged via PR #69 (issue #68; implements #56, first slice of #55 — vendor FD repair stays B9/#65). `manual_fds` (migration 0008), pure-Decimal accrual recomputed on every read (clamp before start, freeze at maturity), `/portfolio/fds` CRUD (404-not-403, no-DB: reads empty / writes 503), additive merge into `/holdings?asset_type=FD` + `/summary.manual` with vendor fields byte-untouched, "Fixed deposits — manual" card + add/edit/delete dialogs. Orchestrator re-verified pre-merge: 794 pytest green in a clean env (the 9 failures in the operator checkout reproduce on `main` — `.env` leakage, pre-existing), 158 vitest + build + tsc, migration idempotent, accruals reconciled by hand, all seven visual states pixel-checked at 1280+375 (both dev-console findings reproduce on `main`). **Deployed 2026-08-21:** `alembic upgrade head` run against Neon (0007→0008, `manual_fds` present with CASCADE FK, 0 rows); Space rebuilt from `space-deploy` @ `b12f04e` (`/portfolio/fds` answers 401, `/portfolio/movers` unaffected); Vercel production READY on merge commit `230849e` with the FD card in the page chunk. No new env vars. Docs: `docs/SPECS/B10.md`, `docs/TESTING/B10.md`. |
+| Recapture today | 🟡 **built 2026-11-10, not merged** | Branch `feat/recapture-today`. Capture on a day that already has a reading now offers "Replace today's snapshot?" → `POST /portfolio/capture?replace=1`: source read first, failed/partial read keeps the earlier reading, row updated in place in one transaction, replaced raw payloads kept. User-triggered only; scheduled runs never replace. (The PR's original late-cron `for_day` filing was dropped in review — it would let a GitHub fallback run file a stale daytime reading under yesterday, which #95 moved the trigger to a Cloudflare Worker to avoid.) No migration. |
 | #65 follow-up — exclude holdings | ✅ **done + deployed 2026-11-10** | Merged via PR #87. **Deployed:** `alembic upgrade head` against Neon (0008→0009, `holding_exclusions` present with CASCADE FK, 0 rows); Space rebuilt from `space-deploy` @ `8254d0c` = `main` @ `5125a19` (`/portfolio/exclusions` answers 401 unauthenticated and is in the OpenAPI spec); Vercel production READY on `5125a19` with the exclude controls in the page chunk. Users can leave any source row out of every figure (the misreported, now double-counted vendor FDs). `holding_exclusions` (migration **0009** — deploy needs `alembic upgrade head`), `/portfolio/exclusions` CRUD, read-time adjustment of history, movers, the AI overview and the dashboard's live totals/allocation; snapshots untouched. Tests: `tests/test_exclusions.py`, `tests/test_api_exclusions.py`, `frontend/tests/exclusions.test.tsx`. |
 | B10 follow-up — FDs in the trend | ✅ **done 2026-08-22** | Merged via PR #71. The B10-deferred half: `/portfolio/history` now prices manual deposits. `history_points` adds each deposit's accrued value *computed at each captured day* (`value_row`) — read-time only, nothing stored, so entering/editing/deleting an FD re-prices the whole line on the next read with no capture run or migration; pre-`start_date` days contribute nothing (clamp-to-principal is for live valuation, not rewriting the past); post-maturity points gain the frozen maturity value. Snapshots stay byte-untouched; both consumers (`/portfolio/history`, AI overview `_history`) inherit one implementation; a failed manual read degrades to vendor-only points. Known caveat documented: days where the vendor's broken FD bucket sits inside captured `total_networth` (#65) double-count until B9 lands. No new deps, no frontend change. Tests: 6 service-level (`tests/test_snapshots.py`, TDD — watched fail first) + 1 HTTP retroactive-pricing test (`tests/test_snapshots_api.py`, whose teardown TRUNCATE now includes `manual_fds`). 819 pytest passed — the only failures are the 2 pre-existing `test_ratelimit` loop flakes that reproduce on the unmodified tree. |
 
@@ -50,15 +51,37 @@ file at every card completion and gate. Newest facts win; keep entries terse.
   deliberately not done.
 - Space: `https://huggingface.co/spaces/heyavasthi/alphadesk`, live at
   `https://heyavasthi-alphadesk.hf.space`. Currently running `space-deploy` @
-  `8254d0c` = `main` @ `5125a19` (deployed 2026-11-10): holding exclusions
-  (#87, migration 0009), token-cache test isolation (#88), Lab layout (#86),
-  trend pan/zoom (#85). Previous: `51579fe` = `main` @ `7a6b9e0` (2026-10-17,
-  Anthropic provider #84 plus #81–#83). **LLM routing
+  `01a9757` = `main` @ `60b5658` (deployed 2026-11-20): IND Money OAuth
+  `resource` = the MCP URL (#90) — IND's November update rejects the bare
+  origin with a 400 "Connection permissions — not valid" page, which broke every
+  new Connect. No migration. Previous: `8254d0c` = `main` @ `5125a19`
+  (2026-11-10): holding exclusions (#87, migration 0009), token-cache test
+  isolation (#88), Lab layout (#86), trend pan/zoom (#85). **LLM routing
   on the Space:** Lab `anthropic` / `claude-opus-5-5` / `LAB_EFFORT=medium`;
   Overview `anthropic` / `claude-sonnet-5-5` / `OVERVIEW_EFFORT=high`; secrets
   `ANTHROPIC_API_KEY` + `ANTHROPIC_WORKSPACE_ID`. Rollback = set both
   `*_PROVIDER=openrouter` and `*_MODEL=deepseek/deepseek-v4.1-flash` (the
   previous routing) and unset the two `*_EFFORT` vars.
+- **Database: Neon `alphadesk-us` (`dawn-truth-49148844`), AWS us-east-1,
+  Postgres 18** — co-located with the Space since 2026-11-21. It was Neon
+  `alphadesk` (`withered-band-08460022`, ap-southeast-1): ~220 ms per round trip
+  from the Space made `/auth/login` take 7–9 s (measured: 8.8 s cold, 2.7 s warm
+  at 220 ms vs 0.15 s / 0.04 s co-located). Moved by pausing the Space,
+  `pg_dump -Fc` → `pg_restore` with `postgres:18` client tools, verifying every
+  table by row count + content md5 (plus sequences, 9 cascade FKs, 25 indexes),
+  swapping the `DATABASE_URL` secret and restarting: ~1 min 45 s down, zero
+  mismatches, Alembic at 0009. **The old Singapore project is kept untouched as
+  the rollback** (rollback = point the secret back; any rows written since the
+  move would be lost) until it is deliberately deleted.
+- **Nightly snapshot trigger: Cloudflare Worker `alphadesk-snapshot-cron`
+  (primary, since 2026-11-21, #95)** on the operator's Cloudflare account,
+  crons `15 18 * * *` / `30 19 * * *` (UTC) — the 01:00 retry also runs the
+  nightly prune (#96) — Worker secret `CRON_SECRET`. Deploy:
+  `cd infra/snapshot-cron && npx wrangler deploy` with a
+  `CLOUDFLARE_API_TOKEN` (Edit Workers template; wrangler's interactive login
+  does not work in agent sessions). Logs: dashboard → Workers → the Worker →
+  Logs. `.github/workflows/snapshot.yml` is the backup and skips scheduled
+  captures that start 06:00–23:00 IST (GitHub was 5–6 h late, #94).
 - Pushing to the Space needs the HF token (`hf auth whoami`). The `space` remote
   has no stored credential, so pass the token via `GIT_ASKPASS`. Never put it
   in the remote URL or git config.

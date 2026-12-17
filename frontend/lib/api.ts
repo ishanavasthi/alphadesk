@@ -283,6 +283,11 @@ export interface AuthStatus {
   revoked?: boolean;
   /** A stored link the server can no longer decrypt (the encryption key moved). */
   undecryptable?: boolean;
+  /**
+   * Still linked, but the token could not be renewed just now (network error,
+   * IND Money 5xx/429). Not a dead link: Disconnect stays, no Reconnect.
+   */
+  unverified?: boolean;
   /** Whose status this is, or null when the caller could not be identified. */
   user_id?: string | null;
 }
@@ -449,12 +454,25 @@ export interface PortfolioSummary {
    * backend that predates B10 or has no database — hence optional.
    */
   manual?: ManualTotals | null;
+  /**
+   * What the reader tracks by hand that is not a fixed deposit (issue #55):
+   * gold, property, unlisted shares, EPF elsewhere. Same additive contract as
+   * `manual`, kept as its own block so an FD figure can never quietly include a
+   * house. Absent on a backend that predates it or has no database.
+   */
+  manual_investments?: ManualInvestmentTotals | null;
 }
 
 /** The manual side of the net worth: what it adds up to, and how many rows. */
 export interface ManualTotals {
   total: string;
   fd_count: number;
+}
+
+/** The non-FD manual rows: stated values, summed. */
+export interface ManualInvestmentTotals {
+  total: string;
+  count: number;
 }
 
 export interface PortfolioHolding {
@@ -531,7 +549,7 @@ export class PortfolioError extends Error {
 }
 
 /** Everything `/portfolio/*` speaks. `PATCH`/`DELETE` arrived with card B10. */
-type PortfolioMethod = "GET" | "POST" | "PATCH" | "DELETE";
+type PortfolioMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 interface PortfolioRequest {
   method?: PortfolioMethod;
@@ -702,6 +720,159 @@ export function getPortfolioHistory(days = 90, signal?: AbortSignal): Promise<Hi
 }
 
 // --------------------------------------------------------------------------- #
+// Projection (issue #57) — scenario arithmetic, not a forecast
+// --------------------------------------------------------------------------- #
+
+/** One year of the projection. `year: 0` is today, before anything moves. */
+export interface ProjectionYear {
+  year: number;
+  /** Projected corpus at the end of that year. */
+  value: string;
+  /** Contributions made by then (the opening corpus is not counted here). */
+  contributed: string;
+  /** The part of `value` the assumed return produced. Negative is possible. */
+  growth: string;
+}
+
+export interface ProjectionAssumptions {
+  corpus: string;
+  cagr_pct: string;
+  monthly_contribution: string;
+  years: number;
+  compounding: "monthly";
+  contribution_timing: "end_of_month";
+}
+
+export interface ProjectionResponse {
+  currency: string;
+  /**
+   * Always `"arithmetic"`. The series is a deterministic computation on the
+   * user's assumptions — never a model's guess at returns.
+   */
+  basis: "arithmetic";
+  /** The mandatory framing sentence; surfaces render it verbatim. */
+  label: string;
+  assumptions: ProjectionAssumptions;
+  series: ProjectionYear[];
+  note: string;
+}
+
+export interface ProjectionInput {
+  corpus: string;
+  cagr_pct: string;
+  monthly_contribution: string;
+  years: number;
+}
+
+/**
+ * POST /portfolio/projection — the year-by-year series for these assumptions.
+ *
+ * Money goes over as strings for the same reason it comes back as strings: the
+ * backend computes in `Decimal`, and a float on the way in would round before
+ * the first month. The response is labelled arithmetic; the UI must keep that
+ * label visible.
+ */
+export function getProjection(
+  input: ProjectionInput,
+  signal?: AbortSignal,
+): Promise<ProjectionResponse> {
+  return portfolioFetch<ProjectionResponse>("/portfolio/projection", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+// --------------------------------------------------------------------------- #
+// Goal (issue #58) — arithmetic toward a target, reusing the projection walk
+// --------------------------------------------------------------------------- #
+
+/**
+ * The latest complete captured total the goal is measured against — excluded
+ * holdings left out and manual FDs added, the same basis as the Projection
+ * card — plus every caveat the history carries. `value` is `null` when no
+ * complete snapshot exists — the card must say what is unknown rather than
+ * plan from an invented zero.
+ */
+export interface GoalCorpus {
+  value: string | null;
+  /** The IST day of the snapshot used. Never implied to be today. */
+  as_of: string | null;
+  source: "latest_complete_snapshot";
+  /** Captured days (not the span). */
+  history_days: number;
+  first_captured_on: string | null;
+  /** Captured days are fewer than the calendar span they sit in. */
+  has_gaps: boolean;
+  /** Days between the latest capture and today. */
+  age_days: number | null;
+  /** The latest day had buckets it could not read, so it was skipped. */
+  partial: boolean;
+  /** The skipped day's failed buckets. */
+  buckets_failed: Array<{ asset_type: string; reason: string }>;
+  skipped_partial_on: string | null;
+}
+
+/** `reached` means the corpus covers it; `unknown` means there is no corpus. */
+export type GoalStatus =
+  | "reached"
+  | "on_track"
+  | "short"
+  | "unreachable"
+  | "unknown";
+
+export interface GoalResponse {
+  currency: string;
+  /** Always `"arithmetic"`; never a model's guess at returns. */
+  basis: "arithmetic";
+  /** The mandatory framing sentence; surfaces render it verbatim. */
+  label: string;
+  /** `months`: whole months left before the target year ends — the walk's horizon. */
+  goal: { target_amount: string; target_year: number; years: number; months: number };
+  assumptions: {
+    cagr_pct: string;
+    monthly_contribution: string | null;
+    compounding: "monthly";
+    contribution_timing: "end_of_month";
+  };
+  corpus: GoalCorpus;
+  /** Smallest monthly contribution whose own projection reaches the target. */
+  required_monthly: string | null;
+  /** Corpus as a share of the target. */
+  progress_pct: string | null;
+  /** The stated contribution as a share of the required run-rate. */
+  run_rate_pct: string | null;
+  /** Where the same walk lands with the stated contribution. */
+  projected_value: string | null;
+  status: GoalStatus;
+  note: string | null;
+}
+
+export interface GoalInput {
+  target_amount: string;
+  target_year: number;
+  monthly_contribution?: string;
+  cagr_pct?: string;
+}
+
+/**
+ * POST /portfolio/goal — the plan for one stated goal, measured against the
+ * latest daily snapshot.
+ *
+ * Money goes over as strings for the same reason it comes back as strings: the
+ * backend computes in `Decimal`. The response is labelled arithmetic and the
+ * UI must keep that label visible.
+ */
+export function getGoal(
+  input: GoalInput,
+  signal?: AbortSignal,
+): Promise<GoalResponse> {
+  return portfolioFetch<GoalResponse>("/portfolio/goal", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+// --------------------------------------------------------------------------- #
 // Top movers (card B8)
 // --------------------------------------------------------------------------- #
 
@@ -777,24 +948,46 @@ export function getMovers(
   return portfolioFetch<MoversResponse>(`/portfolio/movers${query ? `?${query}` : ""}`, signal);
 }
 
+/** A stored reading of one day: what a capture kept or replaced. */
+export interface CapturedReading {
+  total_value: string;
+  captured_at: string | null;
+}
+
 /** The outcome of a capture attempt. `in_flight` means one was already running. */
 export interface CaptureResult {
-  status: "captured" | "already_captured" | "skipped" | "failed" | "in_flight";
+  status: "captured" | "already_captured" | "recaptured" | "skipped" | "failed" | "in_flight";
   captured_on: string | null;
   holdings?: number;
+  /** `partial_recapture` when a recapture was refused to protect a complete day. */
   reason?: string | null;
+  /** The day's stored reading, when one was kept (`already_captured`, a refused recapture). */
+  existing?: CapturedReading | null;
+  /** The reading a `recaptured` call replaced. */
+  replaced?: CapturedReading | null;
 }
 
 /**
  * POST /portfolio/capture — take today's snapshot now.
  *
  * Behind the same gate as the reads, because it acts on the same account.
- * Idempotent: a day that already has a row answers `already_captured` rather
- * than taking a second reading, so this button cannot overwrite the nightly
- * capture — which ran at the time it was timed for — with a later, worse one.
+ * Idempotent: a day that already has a row answers `already_captured` (with the
+ * stored reading in `existing`) rather than taking a second one.
+ *
+ * `replace` is the reader's explicit "recapture now": today's reading is re-read
+ * and replaced. IND Money serves a stale bank balance until it is refreshed in
+ * their app, so the first reading of a day is not necessarily the true one. A
+ * failed or partial read keeps the earlier reading.
  */
-export function capturePortfolioSnapshot(signal?: AbortSignal): Promise<CaptureResult> {
-  return portfolioFetch<CaptureResult>("/portfolio/capture", signal, { method: "POST" });
+export function capturePortfolioSnapshot(
+  signal?: AbortSignal,
+  replace = false,
+): Promise<CaptureResult> {
+  return portfolioFetch<CaptureResult>(
+    `/portfolio/capture${replace ? "?replace=1" : ""}`,
+    signal,
+    { method: "POST" },
+  );
 }
 
 // --------------------------------------------------------------------------- #
@@ -880,6 +1073,102 @@ export function deleteFd(id: string, signal?: AbortSignal): Promise<void> {
 }
 
 // --------------------------------------------------------------------------- #
+// Manual investments (issue #55) — user-supplied holdings
+// --------------------------------------------------------------------------- #
+
+/**
+ * The manual asset classes the card offers.
+ *
+ * Fixed deposits are deliberately absent: they have their own card and their
+ * own terms-based valuation (`ManualFd`), and a second way to enter one would
+ * be a second way to count it.
+ */
+export type ManualInvestmentKind =
+  | "gold"
+  | "unlisted_equity"
+  | "real_estate"
+  | "epf"
+  | "ppf"
+  | "nps"
+  | "bond"
+  | "other";
+
+/**
+ * One manually-entered holding whose value only the reader can state.
+ *
+ * `current_value` is theirs, not a market quote, and `valued_on` is the day it
+ * was true. `pnl`/`pnl_pct` are the server's derivation from the optional cost
+ * basis (`invested_amount`) and are null when it is unknown.
+ */
+export interface ManualInvestment {
+  id: string;
+  kind: ManualInvestmentKind;
+  asset_type: string;
+  asset_type_raw: string | null;
+  label: string;
+  invested_amount: string | null;
+  current_value: string;
+  pnl: string | null;
+  pnl_pct: string | null;
+  valued_on: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ManualInvestmentList {
+  investments: ManualInvestment[];
+  /** Why the list is empty when it is empty for a reason (no database). */
+  note: string | null;
+}
+
+/** What a write sends. `invested_amount` omitted means "cost basis unknown". */
+export interface ManualInvestmentInput {
+  kind: ManualInvestmentKind;
+  label: string;
+  invested_amount?: string | null;
+  current_value: string;
+  valued_on: string;
+}
+
+/** GET /portfolio/manual-investments — every manual holding this caller owns. */
+export function listInvestments(signal?: AbortSignal): Promise<ManualInvestmentList> {
+  return portfolioFetch<ManualInvestmentList>("/portfolio/manual-investments", signal);
+}
+
+/** POST /portfolio/manual-investments — 503 `no_database` when there is none. */
+export function createInvestment(
+  input: ManualInvestmentInput,
+  signal?: AbortSignal,
+): Promise<ManualInvestment> {
+  return portfolioFetch<ManualInvestment>("/portfolio/manual-investments", signal, {
+    method: "POST",
+    body: input,
+  });
+}
+
+/** PATCH /portfolio/manual-investments/{id} — an explicit null clears cost basis. */
+export function updateInvestment(
+  id: string,
+  patch: Partial<ManualInvestmentInput>,
+  signal?: AbortSignal,
+): Promise<ManualInvestment> {
+  return portfolioFetch<ManualInvestment>(
+    `/portfolio/manual-investments/${encodeURIComponent(id)}`,
+    signal,
+    { method: "PATCH", body: patch },
+  );
+}
+
+/** DELETE /portfolio/manual-investments/{id} — 204. Someone else's id is 404. */
+export function deleteInvestment(id: string, signal?: AbortSignal): Promise<void> {
+  return portfolioFetch<void>(
+    `/portfolio/manual-investments/${encodeURIComponent(id)}`,
+    signal,
+    { method: "DELETE" },
+  );
+}
+
+// --------------------------------------------------------------------------- #
 // Excluded holdings (#65 follow-up)
 // --------------------------------------------------------------------------- #
 
@@ -932,6 +1221,99 @@ export function restoreHolding(id: string, signal?: AbortSignal): Promise<void> 
   return portfolioFetch<void>(`/portfolio/exclusions/${encodeURIComponent(id)}`, signal, {
     method: "DELETE",
   });
+}
+
+// --------------------------------------------------------------------------- #
+// Allocation targets and drift (issue #59)
+// --------------------------------------------------------------------------- #
+
+/**
+ * One bucket's target share, as stored.
+ *
+ * `bucket_key` is the snapshot's own bucket vocabulary (an asset-type value).
+ * `band_pct` is what the reader set and may be null; `effective_band_pct` is
+ * the band actually used (5 when they set none), resolved server-side so the
+ * card never re-implements the default.
+ */
+export interface AllocationTarget {
+  bucket_key: string;
+  target_pct: Money;
+  band_pct: Money;
+  effective_band_pct: Money;
+  updated_at: string | null;
+}
+
+export interface AllocationTargetList {
+  targets: AllocationTarget[];
+  /** Why the list is empty when it is empty for a reason (no database). */
+  note: string | null;
+}
+
+/** What one row of a PUT sends. `band_pct` omitted = the default band. */
+export interface AllocationTargetInput {
+  bucket_key: string;
+  target_pct: string;
+  band_pct?: string | null;
+}
+
+/**
+ * A bucket's standing against its target.
+ *
+ * `status` is the only thing that decides an alert:
+ * - `alert`    -- drift is strictly beyond the band;
+ * - `within`   -- at or inside it;
+ * - `unknown`  -- the latest day could not read this bucket (or there is no
+ *                 snapshot). `current_pct` is null, never 0;
+ * - `no_target` -- the bucket was read but the reader set no target for it.
+ *
+ * `cause` is always `"unattributed"` until flow-aware net worth (B1) exists:
+ * a snapshot difference cannot tell a transfer apart from a market move.
+ */
+export type DriftStatus = "alert" | "within" | "unknown" | "no_target";
+
+export interface DriftBucket {
+  bucket_key: string;
+  target_pct: Money;
+  band_pct: string;
+  current_pct: Money;
+  current_value: Money;
+  drift_pct: Money;
+  status: DriftStatus;
+  /** The recorded reason the reading is unknown (`throttled`, `no_snapshot`, …). */
+  partial_reason: string | null;
+  cause: "unattributed";
+}
+
+export interface DriftResponse {
+  /** The captured day compared against, or null when none exists yet. */
+  as_of: string | null;
+  buckets: DriftBucket[];
+  /** Buckets that day failed to read, straight off the snapshot's marker. */
+  partial: Array<{ asset_type: string; reason: string }>;
+  note: string | null;
+  /** The one statement of when cause attribution will exist. Always present. */
+  attribution_note: string;
+}
+
+/** GET /portfolio/targets -- the caller's target set. */
+export function listAllocationTargets(signal?: AbortSignal): Promise<AllocationTargetList> {
+  return portfolioFetch<AllocationTargetList>("/portfolio/targets", signal);
+}
+
+/** PUT /portfolio/targets -- replace the whole set atomically. */
+export function putAllocationTargets(
+  targets: AllocationTargetInput[],
+  signal?: AbortSignal,
+): Promise<AllocationTargetList> {
+  return portfolioFetch<AllocationTargetList>("/portfolio/targets", signal, {
+    method: "PUT",
+    body: { targets },
+  });
+}
+
+/** GET /portfolio/drift -- current vs target per bucket, latest captured day. */
+export function getAllocationDrift(signal?: AbortSignal): Promise<DriftResponse> {
+  return portfolioFetch<DriftResponse>("/portfolio/drift", signal);
 }
 
 // --------------------------------------------------------------------------- #

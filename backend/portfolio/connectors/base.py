@@ -13,8 +13,10 @@ cross-user leaks get written.
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 from abc import ABC, abstractmethod
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, Iterator, Optional
 
 from portfolio.models import (
     Allocation,
@@ -26,8 +28,33 @@ from portfolio.models import (
     Sip,
 )
 
+if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+
 #: The single user every call site passes until F3 lands real accounts.
 LOCAL_USER_ID = "local"
+
+#: Set while serving a deliberate re-read (the Refresh button's ``?fresh=1``,
+#: the overview's Regenerate ``?force=1``). A connector that shares recent reads
+#: between callers (see `IndMoneyConnector`) must go to the source instead.
+_FRESH_READS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "portfolio_fresh_reads", default=False
+)
+
+
+@contextlib.contextmanager
+def fresh_reads(enabled: bool = True) -> Iterator[None]:
+    """Within this block every connector read goes to the source."""
+    token = _FRESH_READS.set(bool(enabled) or _FRESH_READS.get())
+    try:
+        yield
+    finally:
+        _FRESH_READS.reset(token)
+
+
+def fresh_reads_requested() -> bool:
+    return _FRESH_READS.get()
 
 
 class PortfolioConnector(ABC):
@@ -83,5 +110,16 @@ class PortfolioConnector(ABC):
         refresh at all, in which case only re-authorization restores the link.
         """
 
+    async def prepare(self, session: Optional[AsyncSession]) -> None:
+        """Per-request hook: let the connector use the request's DB session.
 
-__all__ = ["LOCAL_USER_ID", "PortfolioConnector"]
+        Called once per request (before any source call) with the session the
+        route already holds. A connector that keeps persisted state of its own
+        overrides this so a cold read joins that session rather than checking
+        out a second connection (issue #93). Sources with nothing to hydrate
+        inherit this no-op.
+        """
+        return None
+
+
+__all__ = ["LOCAL_USER_ID", "PortfolioConnector", "fresh_reads", "fresh_reads_requested"]

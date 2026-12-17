@@ -1,0 +1,84 @@
+Scheme Code;ISIN Div Payout/ ISIN Growth;ISIN Div Reinvestment;Scheme Name;Plan;Option;Net Asset Value;Date
+Open Ended Schemes(Children’s Fund - Childrens' Fund)
+ 
+Axis Mutual Fund
+ 
+135762;INF846K01WO1;-;Axis Children's Fund;Direct Plan;Growth Option;31.9500;15-Dec-2026
+135765;INF846K01WP8;-;Axis Children's Fund;Direct Plan;IDCW Option;29.4317;15-Dec-2026
+135759;INF846K01WJ1;-;Axis Children's Fund;Regular Plan;Growth Option;27.7615;15-Dec-2026
+135760;INF846K01WK9;-;Axis Children's Fund;Regular Plan;IDCW Option;25.6122;15-Dec-2026
+Open Ended Schemes(Debt Scheme - Liquid Fund)
+ 
+Bandhan Mutual Fund
+ 
+108694;INF194K01VP5;INF194K01VO8;BANDHAN LIQUID Fund;;;0;02-Oct-2008
+108692;INF194K01VZ4;INF194K01VY7;BANDHAN LIQUID Fund;Regular Plan;Daily IDCW;1001.4161;15-Dec-2026
+108690;INF194K01VX9;-;BANDHAN LIQUID Fund;Regular Plan;Growth;3443.5213;15-Dec-2026
+108693;INF194K01WF4;INF194K01WE7;BANDHAN LIQUID Fund;Regular Plan;Monthly IDCW;1002.9685;15-Dec-2026
+ 
+Axis Mutual Fund
+ 
+128954;INF846K01NH4;-;Axis Liquid Fund;Direct Plan;Bonus Option;2215.5705;05-May-2020
+120388;-;INF846K01DA0;Axis Liquid Fund;Direct Plan;Daily IDCW Option;1000.9560;15-Dec-2026
+120389;INF846K01CX4;-;Axis Liquid Fund;Direct Plan;Growth Option;3212.5860;15-Dec-2026
+120391;INF846K01CY2;INF846K01CZ9;Axis Liquid Fund;Direct Plan;Monthly IDCW Option;1004.3834;15-Dec-2026
+120390;INF846K01DB8;INF846K01DC6;Axis Liquid Fund;Direct Plan;Weekly IDCW Option;1002.3006;15-Dec-2026
+Open Ended Schemes(Equity Scheme - Contra Fund)
+ 
+Kotak Mahindra Mutual Fund
+ 
+119769;INF174K01KZ9;-;Kotak Contra Fund;Direct Plan;Growth;188.924;15-Dec-2026
+119768;INF174K01LA0;INF174K01LB8;Kotak Contra Fund;Direct Plan;IDCW - Payout & Re-investment of Income Distribution cum capital withdrawal option;67.228;15-Dec-2026
+Open Ended Schemes(Equity Schemes - Contra Fund)
+ 
+Bandhan Mutual Fund
+ 
+154599;INF194KB1LC0;INF194KB1LD8;Bandhan Contra Fund;Direct Plan;Annual IDCW;10.6733;15-Dec-2026
+154600;INF194KB1KX8;-;Bandhan Contra Fund;Direct Plan;Growth;10.6733;15-Dec-2026
+Open Ended Schemes(Equity Scheme - Sectoral/ Thematic)
+ 
+Aditya Birla Sun Life Mutual Fund
+ 
+125598;INF209K013W3;INF209K015W8;Aditya Birla Sun Life Banking and Financial Services Fund;Direct Plan;IDCW Payout;32.92;15-Dec-2026
+125597;INF209K014W1;-;Aditya Birla Sun Life Banking and Financial Services Fund;Direct Plan;GROWTH;74.68;15-Dec-2026
+Open Ended Schemes(Equity Schemes - Sectoral Fund)
+ 
+Bajaj Finserv Mutual Fund
+ 
+153937;INF0QA701BZ6;-;Bajaj Finserv Banking and Financial Services Fund;Direct Plan;Growth;10.696;15-Dec-2026
+153938;INF0QA701CA7;INF0QA701CB5;Bajaj Finserv Banking and Financial Services Fund;Direct Plan;IDCW;10.696;15-Dec-2026
+Open Ended Schemes(Equity Schemes - Thematic Fund)
+ 
+360 ONE Mutual Fund
+ 
+149318;INF579M01AI2;-;360 ONE QUANT FUND;Direct Plan;GROWTH Option;20.0302;15-Dec-2026
+149319;INF579M01AJ0;INF579M01AK8;360 ONE QUANT FUND;Direct Plan;IDCW Option;20.0302;15-Dec-2026
+Open Ended Schemes(Equity Scheme - ELSS)
+ 
+Aditya Birla Sun Life Mutual Fund
+ 
+119544;INF209K01UN8;-;Aditya Birla Sun Life ELSS Tax Saver Fund;Direct Plan;GROWTH;72.89;15-Dec-2026
+107745;INF209K01108;-;Aditya Birla Sun Life ELSS Tax Saver Fund;Regular Plan;GROWTH;64.66;15-Dec-2026
+Open Ended Schemes(Equity Schemes - ELSS- Tax Saver Fund)
+ 
+Axis Mutual Fund
+ 
+120503;INF846K01EW2;-;Axis ELSS- Tax Saver Fund;Direct Plan;Growth Option;119.9049;15-Dec-2026
+120502;INF846K01EX0;INF846K01EY8;Axis ELSS- Tax Saver Fund;Direct Plan;IDCW Option;55.4806;15-Dec-2026
+Open Ended Schemes(Debt Scheme - Corporate Bond Fund)
+ICICI Prudential Mutual Fund
+ 
+130947;INF109KA1I84;-;ICICI Prudential Corporate Bond Fund;;;14.9782;24-Apr-2020
+111988;INF109K01CR9;-;ICICI Prudential Corporate Bond Fund;;;10.1065;16-Sep-2022
+120695;INF109K013B8;-;ICICI Prudential Corporate Bond Fund;;;10.1008;16-Sep-2022
+120696;INF109K014B6;INF109K015B3;ICICI Prudential Corporate Bond Fund;;;12.1669;16-Sep-2022
+120692;INF109K016B1;-;ICICI Prudential Corporate Bond Fund;Direct Plan;Growth;33.7914;15-Dec-2026
+131152;INF109KA1N38;INF109KA1N20;ICICI Prudential Corporate Bond Fund;;;12.8827;16-Sep-2022
+120697;INF109K017B9;INF109K018B7;ICICI Prudential Corporate Bond Fund;Direct Plan;Monthly IDCW;10.2663;15-Dec-2026
+120694;INF109K019B5;INF109K012C8;ICICI Prudential Corporate Bond Fund;Direct Plan;Quarterly IDCW;15.6202;15-Dec-2026
+Open Ended Schemes(Gilt)
+ 
+ICICI Prudential Mutual Fund
+ 
+120606;INF109K019C3;INF109K010D0;ICICI Prudential Gilt Fund Investment Plan PF Option;;;10.9255;25-May-2018
+120605;INF109K011D8;-;ICICI Prudential Gilt Fund Investment Plan PF Option;;;35.5313;25-May-2018

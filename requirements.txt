@@ -52,3 +52,9 @@ greenlet==3.5.5
 # *direct* dep and an unpinned bump would change what "verified" means.
 # RS256 needs PyJWT's `crypto` extra, which is `cryptography` — pinned above.
 PyJWT==2.13.0
+
+# --- Error tracking (issue #62) ------------------------------------------
+# Initialised in `backend/observability.py` only when SENTRY_DSN is set; with
+# no DSN it is a strict no-op. Every event is scrubbed of tokens, holdings,
+# cookies, query strings and request bodies before it leaves the process.
+sentry-sdk==2.54.0

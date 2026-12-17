@@ -167,3 +167,32 @@ def test_test_database_url_wins_over_database_url() -> None:
 
 def test_normalize_url_default_driver_is_asyncpg() -> None:
     assert normalize_url("postgresql://u:p@h/db").startswith(ASYNC_DRIVER + "://")
+
+
+# --------------------------------------------------------------------------
+# pool settings (issue #93)
+# --------------------------------------------------------------------------
+
+
+async def test_engine_pool_recycles_before_neon_scales_to_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`pool_recycle` at or below Neon's 5-minute scale-to-zero window.
+
+    A pool outliving the window hands out sockets to a suspended compute and
+    keeps the compute from suspending at all (docs/auth_db_providers.md ->
+    "Connection settings"). Pre-ping is kept on top of recycle, deliberately:
+    recycle handles the predictable death, pre-ping the rest (compute restart,
+    dropped network, pooler-closed connections) at one round trip per checkout.
+    """
+    from db.session import POOL_RECYCLE_SECONDS, dispose_engine, get_engine
+
+    monkeypatch.setenv("DATABASE_URL", DEFAULT_TEST_DB_URL)
+    await dispose_engine()
+    try:
+        pool = get_engine().pool
+        assert pool._recycle == POOL_RECYCLE_SECONDS
+        assert POOL_RECYCLE_SECONDS <= 300
+        assert pool._pre_ping is True
+    finally:
+        await dispose_engine()

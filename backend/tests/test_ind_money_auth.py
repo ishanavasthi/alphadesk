@@ -22,6 +22,7 @@ from datetime import timedelta
 from typing import Any, Iterator
 from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from sqlalchemy import select, text
 
@@ -174,6 +175,24 @@ async def test_purge_expired_pending_leaves_fresh_rows(
     async with db_env() as session:
         remaining = (await session.execute(select(OAuthPending.user_id))).scalars().all()
     assert remaining == [USER_A]
+
+
+async def test_purge_expired_pending_uses_a_passed_session(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """`/internal/prune` hands over its own session rather than opening one."""
+    stale = await auth.begin_login(USER_A, REDIRECT)
+    stale_state = parse_qs(urlsplit(stale).query)["state"][0]
+    async with db_env() as session:
+        await session.execute(
+            text("UPDATE oauth_pending SET created_at = :t WHERE state = :s"),
+            {"t": utcnow() - timedelta(minutes=11), "s": stale_state},
+        )
+        await session.commit()
+
+    async with db_env() as session:
+        assert await auth.purge_expired_pending(session) == 1
+        assert (await session.execute(select(OAuthPending))).first() is None
 
 
 # --------------------------------------------------------------------------- #
@@ -427,10 +446,92 @@ async def test_a_transient_refresh_failure_is_not_revocation(
 
     status = await store.status_verified()
 
-    assert status["authenticated"] is False
+    # Still linked, just not verified right now (issue #80): reporting it logged
+    # out is what put Reconnect up and hid Disconnect during an outage.
+    assert status["authenticated"] is True
+    assert status["unverified"] is True
     assert status["revoked"] is False
     row = await _row(db_env, USER_A)
     assert row is not None and row.status == "active", "credentials survive a 5xx"
+
+
+@pytest.mark.parametrize("failure", ["network", 429, 408, 502])
+async def test_a_transient_refresh_failure_keeps_the_link_linked(
+    db_env: Any, broker: FakeBroker, failure: Any
+) -> None:
+    """Only a verdict on the grant is revocation; an outage is not (issue #80)."""
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    store._expires_at = 0.0
+    if failure == "network":
+        broker.token_error = httpx.ConnectError("connection refused")
+    else:
+        broker.token_status = failure
+
+    with pytest.raises(auth.MCPAuthError) as excinfo:
+        await store.get_token()
+    assert not isinstance(excinfo.value, auth.MCPAuthInvalid)
+
+    status = await store.status_verified()
+    assert status["authenticated"] is True and status["revoked"] is False
+    row = await _row(db_env, USER_A)
+    assert row is not None and row.status == "active"
+    assert row.refresh_token_enc is not None and row.client_id == "cli-1"
+
+    # And once the source answers again, the same link just works.
+    broker.token_error = None
+    broker.token_status = 200
+    assert (await store.status_verified()).get("unverified") is None
+
+
+async def test_invalid_grant_is_revoked(db_env: Any, broker: FakeBroker) -> None:
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    store._expires_at = 0.0
+    broker.token_status = 400
+    broker.token_body = {"error": "invalid_grant"}
+
+    status = await store.status_verified()
+
+    assert status["authenticated"] is False and status["revoked"] is True
+
+
+async def test_after_logout_the_same_store_reports_not_linked_not_revoked(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """Disconnect means Connect next, not Reconnect (issue #80).
+
+    The cached store hydrated from the row before logout; logout deleted the
+    row but the store still believed in it, so the next status poll answered
+    `revoked`.
+    """
+    await _link(USER_A)
+    store = auth.AuthStore.for_user(USER_A)
+    assert (await store.status_verified())["authenticated"] is True
+
+    await auth.logout(USER_A)
+
+    status = await auth.AuthStore.for_user(USER_A).status_verified()
+    assert status["authenticated"] is False
+    assert status["revoked"] is False
+    assert await _row(db_env, USER_A) is None
+
+
+async def test_a_never_linked_user_is_not_reported_revoked(
+    db_env: Any, broker: FakeBroker
+) -> None:
+    """No link is not a revoked link (issue #80).
+
+    With no stored credential, `status_verified` used to set `_revoked = True`
+    before answering. That made a first-time user's status say "revoked", so the
+    Lab offered "Reconnect" to someone who had never connected. Revoked means a
+    stored grant was rejected; with no row there is nothing to reject.
+    """
+    status = await auth.auth_status(USER_A)
+
+    assert status["authenticated"] is False
+    assert status["revoked"] is False
+    assert await _row(db_env, USER_A) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -680,3 +781,91 @@ async def test_the_store_cache_is_bounded(db_env: Any) -> None:
         auth.AuthStore.for_user(f"user_{index}")
     assert len(auth._stores) <= auth._CACHE_MAX
     assert len(auth._locks) <= auth._CACHE_MAX
+
+
+# --------------------------------------------------------------------------- #
+# One HTTP client per process (issue #93)
+# --------------------------------------------------------------------------- #
+def test_http_client_is_shared_across_calls() -> None:
+    """Every OAuth step reuses one client: a fresh `AsyncClient` per call meant
+    a fresh TLS handshake for discovery, registration, token and revocation."""
+    auth.reset_http_client()
+    first = auth._http_client()
+    try:
+        assert auth._http_client() is first
+    finally:
+        auth.reset_http_client()
+    assert auth._http_client() is not first
+    auth.reset_http_client()
+
+
+async def test_the_shared_client_never_carries_one_users_cookie_to_another(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `Set-Cookie` from the auth server must not ride on the next caller's request."""
+    import httpx
+
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie"))
+        return httpx.Response(
+            200,
+            json={"access_token": "acc"},
+            headers=[
+                ("set-cookie", "sid=user-a-session; Path=/"),
+                ("set-cookie", "lb=node-1; Domain=mcp.indmoney.com; Path=/"),
+            ],
+        )
+
+    real_client = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", factory)
+    auth.reset_http_client()
+    client = auth._http_client()
+    try:
+        await client.post(f"{ISSUER}/token", data={"user": "a"})
+        await client.post(f"{ISSUER}/token", data={"user": "b"})
+        client.cookies.set("forced", "1", domain="mcp.indmoney.com")
+        await client.get(f"{ISSUER}/.well-known/oauth-authorization-server")
+    finally:
+        await auth.aclose_http_client()
+    assert seen == [None, None, None]
+    assert len(client.cookies.jar) == 0
+
+
+async def test_aclose_http_client_closes_and_forgets_the_shared_client() -> None:
+    client = auth._http_client()
+    await auth.aclose_http_client()
+    assert client.is_closed
+    assert auth._http_client() is not client
+    await auth.aclose_http_client()
+    await auth.aclose_http_client()  # nothing open: a no-op, not an error
+
+
+def test_app_shutdown_closes_the_shared_http_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The app lifespan closes the OAuth client, even if closing MCP sessions fails."""
+    from fastapi.testclient import TestClient
+
+    import api.main as main
+    from tools import mcp_sessions
+
+    closed: list[str] = []
+
+    async def failing_aclose_all(timeout: float = 5.0) -> None:
+        closed.append("sessions")
+        raise RuntimeError("boom")
+
+    async def fake_aclose_http_client() -> None:
+        closed.append("http")
+
+    monkeypatch.setattr(mcp_sessions, "aclose_all", failing_aclose_all)
+    monkeypatch.setattr(auth, "aclose_http_client", fake_aclose_http_client)
+    with pytest.raises(RuntimeError, match="boom"):
+        with TestClient(main.app):
+            assert closed == []
+    assert closed == ["sessions", "http"]

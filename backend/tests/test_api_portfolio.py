@@ -126,6 +126,19 @@ def _client(connector: PortfolioConnector) -> Iterator[TestClient]:
         app.dependency_overrides.pop(connector_for_request, None)
 
 
+class _NoSectorConnector(StubConnector):
+    """The demo portfolio with the source's whole-portfolio sector aggregate empty.
+
+    Issue #79's shape: the snapshot carries no sector rows while the
+    per-asset-type breakdown route (a separate source call) still answers with
+    sectors. The summary route must serve the empty list verbatim.
+    """
+
+    async def fetch_snapshot(self, user_id: str) -> Any:
+        snapshot = await super().fetch_snapshot(user_id)
+        return snapshot.model_copy(update={"by_sector": []})
+
+
 @pytest.fixture
 def client() -> Iterator[TestClient]:
     yield from _client(StubConnector())
@@ -243,6 +256,22 @@ def test_summary_shape(client: TestClient) -> None:
     wallet = next(s for s in body["by_asset_type"] if s["asset_type_raw"] == "US_STOCK_WALLET")
     assert wallet["asset_type"] == "UNKNOWN"
     assert wallet["us_exposure"] is True
+
+
+def test_summary_carries_an_empty_by_sector_verbatim() -> None:
+    """Issue #79: an empty whole-portfolio aggregate is served as empty.
+
+    Nothing here can invent a sector composition -- `by_asset_type` rows carry
+    no sector -- so the route must pass the source's empty list through. The
+    frontend explains the limitation off exactly this empty list; dropping the
+    key or fabricating rows would hide the reason.
+    """
+    for client in _client(_NoSectorConnector()):
+        body = client.get("/portfolio/summary").json()
+        assert body["by_sector"] == []
+        # The rest of the snapshot is untouched: one empty aggregate, not a
+        # failed summary.
+        assert body["by_asset_type"]
 
 
 def test_holdings_shape_and_null_cost_basis(client: TestClient) -> None:

@@ -1,0 +1,24 @@
+// Nightly snapshot + AMFI ingest trigger for AlphaDesk (#94, #43). See README.md.
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "alphadesk-snapshot-cron",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  // Cron-only Worker: no public URL to probe or abuse.
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    // UTC. Keep in sync with CAPTURE_CRONS in src/run.js (#96: the 01:00 retry
+    // also prunes, so there is no separate Sunday prune cron) — an expression
+    // missing from there is rejected as "Unknown cron".
+    "crons": [
+      "15 18 * * *", // 23:45 IST  primary capture (never prunes)
+      "30 19 * * *" // 01:00 IST  retry, then the AMFI fund ingest (#43), then the nightly prune
+    ]
+  },
+  "vars": {
+    "BACKEND_URL": "https://heyavasthi-alphadesk.hf.space"
+  },
+  // CRON_SECRET is a Worker secret: `npx wrangler secret put CRON_SECRET`.
+  "observability": { "enabled": true }
+}

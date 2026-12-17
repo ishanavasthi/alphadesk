@@ -22,6 +22,12 @@
 # Actions tab until you have.
 #
 # ---------------------------------------------------------------------------
+# **Primary vs backup (#94).** The Cloudflare Worker in infra/snapshot-cron fires
+# these same crons on the minute and is the primary trigger. This workflow is
+# the backup: GitHub had been starting it 5-6 h late (median 5 h 24 m in
+# Nov 2026), so a scheduled capture that starts after 06:00 IST skips itself
+# (see the first step) rather than claiming the next day's slot.
+#
 # Timing. Cron on GitHub is UTC and **best-effort — runs can start late**, which
 # is precisely why the backend attributes a capture to an IST calendar day with
 # a 06:00 IST cutoff rather than trusting the clock it happens to run on:
@@ -38,6 +44,12 @@
 #   19:45 UTC Sun          prune: drop snapshot_raw payloads older than 90 days.
 #                          Normalized rows and daily totals are kept forever.
 #
+# The 01:00 IST schedule also runs the `amfi` job (#43): POST
+# /internal/amfi-ingest, after AMFI has published NAVAll.txt (~23:00 IST). The
+# Worker does the same on its 01:00 run; this is the backup. No late-start
+# guard: every row carries its own NAV date and the ingest is an upsert, so a
+# late or duplicate run is harmless.
+#
 # ---------------------------------------------------------------------------
 # **The 60-day landmine.** GitHub disables scheduled workflows in a repository
 # with no activity for 60 days — silently, and for keepalive.yml at the same
@@ -52,11 +64,15 @@ on:
   schedule:
     - cron: "15 18 * * *"    # 23:45 IST — primary
     - cron: "30 19 * * *"    # 01:00 IST — retry (same attributed day)
-    - cron: "45 19 * * 0"    # Sunday — prune old raw payloads
+    - cron: "45 19 * * 0"    # Sunday — prune old raw payloads (backup; the Worker prunes nightly, #96)
   workflow_dispatch:
     inputs:
       prune:
         description: "Run the raw-payload prune instead of a capture"
+        type: boolean
+        default: false
+      amfi:
+        description: "Run the AMFI fund ingest instead of a capture"
         type: boolean
         default: false
 
@@ -69,7 +85,7 @@ jobs:
     # retry already covered that day 15 minutes earlier.
     if: >-
       github.event_name == 'schedule' && github.event.schedule != '45 19 * * 0'
-      || github.event_name == 'workflow_dispatch' && inputs.prune != true
+      || github.event_name == 'workflow_dispatch' && inputs.prune != true && inputs.amfi != true
     runs-on: ubuntu-latest
     # Worst case, computed rather than guessed — the final retry must never be
     # killed by the job clock, because a killed retry is a permanently lost day:
@@ -79,7 +95,30 @@ jobs:
     # 40 leaves headroom for runner setup and a slow checkout-free start.
     timeout-minutes: 40
     steps:
+      - name: Skip if too late for tonight
+        id: window
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # This workflow is the BACKUP trigger (#94); the Cloudflare Worker in
+          # infra/snapshot-cron is primary and fires on the minute. GitHub has
+          # been starting these runs 5-6 h late. Past 06:00 IST the backend files
+          # a capture under the *next* day, and first capture wins — so a late
+          # backup run would take tomorrow's slot with this morning's numbers and
+          # make tomorrow's on-time 23:45 capture skip. Between 06:00 and 23:00
+          # IST a scheduled run therefore does nothing. Manual runs are exempt.
+          hour=$(TZ=Asia/Kolkata date +%-H)
+          if [ "$EVENT" = "schedule" ] && [ "$hour" -ge 6 ] && [ "$hour" -lt 23 ]; then
+            echo "::notice::Started at $(TZ=Asia/Kolkata date +%H:%M) IST, past the 06:00 IST"\
+                 "cutoff for the night it was scheduled for. Skipping so it cannot claim"\
+                 "the next day's slot; the Cloudflare Worker owns on-time capture."
+            echo "late=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "late=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Check configuration
+        if: steps.window.outputs.late != 'true'
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -94,6 +133,7 @@ jobs:
           fi
 
       - name: Wake the Space
+        if: steps.window.outputs.late != 'true'
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
         run: |
@@ -126,6 +166,7 @@ jobs:
           exit 1
 
       - name: Trigger capture
+        if: steps.window.outputs.late != 'true'
         env:
           BACKEND_URL: ${{ vars.BACKEND_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
@@ -255,3 +296,42 @@ jobs:
           echo "prune: HTTP $code"
           cat response.json 2>/dev/null || true
           if [ "$code" != "200" ]; then echo "::error::Prune failed ($code)."; exit 1; fi
+
+  amfi:
+    if: >-
+      github.event_name == 'schedule' && github.event.schedule == '30 19 * * *'
+      || github.event_name == 'workflow_dispatch' && inputs.amfi == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Ingest AMFI NAVAll.txt
+        env:
+          BACKEND_URL: ${{ vars.BACKEND_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$BACKEND_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::error::BACKEND_URL variable and CRON_SECRET secret are required."
+            exit 1
+          fi
+          root="${BACKEND_URL%/}/"
+          deadline=$(( $(date +%s) + 420 ))
+          attempt=0
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            attempt=$(( attempt + 1 ))
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -m 20 "$root" || true)
+            code=${code:-000}
+            echo "wake attempt $attempt: HTTP $code"
+            if [ "$code" = "200" ]; then break; fi
+            sleep 10
+          done
+          # The backend answers 502 and writes nothing when AMFI's file is an
+          # error page, cut off, headerless or nearly empty, so anything but a
+          # 200 is a night with no NAVs stored.
+          code=$(curl -sS -X POST -m 180 \
+            -H "x-cron-secret: $CRON_SECRET" \
+            -o response.json -w '%{http_code}' \
+            "${BACKEND_URL%/}/internal/amfi-ingest" || true)
+          code=${code:-000}
+          echo "amfi-ingest: HTTP $code"
+          cat response.json 2>/dev/null || true
+          if [ "$code" != "200" ]; then echo "::error::AMFI ingest failed ($code)."; exit 1; fi

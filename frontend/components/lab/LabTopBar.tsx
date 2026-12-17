@@ -1,7 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { AlertTriangle, Github, KeyRound, Loader2, LogOut } from "lucide-react";
+import {
+  AlertTriangle,
+  Github,
+  KeyRound,
+  Loader2,
+  LogOut,
+  RefreshCw,
+} from "lucide-react";
 
 import { useIndMoney } from "@/components/AuthProvider";
 import { AppNav } from "@/components/shell/AppNav";
@@ -35,7 +42,8 @@ const NAV_LINKS = [
  * here.
  */
 export function LabTopBar() {
-  const { authed, waking, busy, error, connect, disconnect } = useIndMoney();
+  const { authed, needsReconnect, waking, busy, error, connect, reconnect, disconnect } =
+    useIndMoney();
   const checking = authed === null;
 
   return (
@@ -71,6 +79,26 @@ export function LabTopBar() {
             )}
           </Chip>
         </button>
+      ) : needsReconnect ? (
+        // Same dead-link state as the dashboard's revoked chip, same press:
+        // replace the stored grant through OAuth instead of removing it first
+        // (issue #80). No unlink is offered here.
+        <button
+          type="button"
+          onClick={() => void reconnect()}
+          disabled={busy}
+          title="Reconnect IND Money"
+          className="rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-60"
+        >
+          <Chip tone="warn">
+            IND Money · reconnect
+            {busy ? (
+              <Loader2 className="h-3 w-3 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3 w-3" />
+            )}
+          </Chip>
+        </button>
       ) : (
         <Button
           variant="accent"
@@ -80,7 +108,9 @@ export function LabTopBar() {
           title={
             waking
               ? "The backend is cold-starting — this can take up to a minute."
-              : (error ?? "Authenticate the backend with IND Money.")
+              : checking
+                ? "Confirming the backend still holds a valid IND Money session."
+                : (error ?? "Authenticate the backend with IND Money.")
           }
         >
           {busy || checking ? (
@@ -90,7 +120,13 @@ export function LabTopBar() {
           ) : (
             <KeyRound className="h-3.5 w-3.5" />
           )}
-          {waking ? "Waking backend…" : error ? "Connect failed — retry" : "Connect IND Money"}
+          {waking
+            ? "Waking backend…"
+            : checking
+              ? "Checking…"
+              : error
+                ? "Connect failed — retry"
+                : "Connect IND Money"}
         </Button>
       )}
       <a

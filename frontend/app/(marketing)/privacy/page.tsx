@@ -12,7 +12,7 @@ export default function PrivacyPage() {
   return (
     <LegalPage
       title="Privacy Policy"
-      updated="16 August 2026"
+      updated="16 December 2026"
       summary="AlphaDesk reads your IND Money portfolio read-only, over OAuth, to compute and show you your own dashboard. It places no orders and shows descriptive analytics only, never investment advice. This policy explains exactly what is read, why, where it is stored, how long it is kept, who processes it, and how to delete it."
     >
       <section>
@@ -169,6 +169,14 @@ export default function PrivacyPage() {
             overview are explicitly kept out of tracing.
           </li>
           <li>
+            <b className="font-semibold text-foreground">Sentry</b> (error tracking) receives a
+            crash report when something breaks: the error message, its stack trace and the page
+            route. It never receives your holdings, net worth, broker tokens, cookies, query
+            strings or request bodies &mdash; those are stripped both in your browser before the
+            report is sent and again on the server, and the tracking is only active when the
+            operator has configured a Sentry DSN.
+          </li>
+          <li>
             <b className="font-semibold text-foreground">Clerk</b> (identity) handles sign-in and
             holds your email address and user id.
           </li>
@@ -186,8 +194,8 @@ export default function PrivacyPage() {
         </ul>
         <p>
           Some of these process data outside India. IND Money itself is your broker platform, not
-          our subprocessor: it is the source you authorize us to read. We use no advertising,
-          analytics or error-tracking third parties.
+          our subprocessor: it is the source you authorize us to read. We use no advertising or
+          analytics third parties, and the only error tracking is Sentry, described above.
         </p>
       </section>
 

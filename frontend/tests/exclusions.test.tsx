@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { HoldingExclusion, PortfolioHolding, PortfolioSummary } from "@/lib/api";
-import { applyExclusions } from "@/components/portfolio/exclusions";
+import { adjustedNetWorth, applyExclusions } from "@/components/portfolio/exclusions";
 import { HoldingsTable } from "@/components/portfolio/HoldingsTable";
 import { StatCards } from "@/components/portfolio/StatCards";
 
@@ -135,6 +135,38 @@ describe("applyExclusions", () => {
     const result = applyExclusions(SUMMARY, [FUND], [exclusion("FD:A")]);
     expect(result.summary).toBe(SUMMARY);
     expect(result.pending).toBe(1);
+  });
+});
+
+describe("adjustedNetWorth (the Projection card's corpus)", () => {
+  it("is net worth after exclusions plus manual FDs — the Goal card's basis", () => {
+    const excluded = applyExclusions(SUMMARY, [FD_A, FD_B, FUND], [
+      exclusion("FD:A"),
+      exclusion("FD:B"),
+    ]);
+    expect(adjustedNetWorth(excluded, null)).toBe(120000);
+    expect(adjustedNetWorth(excluded, { total: 15500, count: 2 })).toBe(135500);
+    // Manual investments (#55) add on top, like the headline figure.
+    expect(
+      adjustedNetWorth(excluded, { total: 15500, count: 2 }, { total: 4500, count: 1 }),
+    ).toBe(140000);
+    expect(adjustedNetWorth(excluded, null, { total: 0, count: 0 })).toBe(120000);
+  });
+
+  it("matches the StatCards headline net worth", () => {
+    const excluded = applyExclusions(SUMMARY, [FD_A, FD_B, FUND], [exclusion("FD:A")]);
+    const manual = { total: 10000, count: 1 };
+    render(
+      <StatCards
+        summary={SUMMARY}
+        holdingsCount={3}
+        countIsPartial={false}
+        manual={manual}
+        excluded={excluded}
+      />,
+    );
+    expect(adjustedNetWorth(excluded, manual)).toBe(130162);
+    expect(screen.getAllByText("₹1,30,162").length).toBeGreaterThanOrEqual(1);
   });
 });
 

@@ -82,6 +82,9 @@ _SCRUB_VARS = frozenset(
         "CLERK_ISSUER",
         "CLERK_AUTHORIZED_PARTIES",
         "CRON_SECRET",
+        "SENTRY_DSN",
+        "SENTRY_TRACES_SAMPLE_RATE",
+        "SENTRY_ENVIRONMENT",
         "LANGCHAIN_TRACING_V2",
         "LANGCHAIN_API_KEY",
         "LANGCHAIN_PROJECT",
@@ -309,7 +312,11 @@ _ALL_TABLES = (
     "watchlist",
     "portfolio_cache",
     "manual_fds",
+    "manual_investments",
     "holding_exclusions",
+    "allocation_targets",
+    "fund_reference",
+    "fund_nav",
 )
 
 

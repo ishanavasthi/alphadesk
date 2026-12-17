@@ -36,8 +36,12 @@ credential and no admin-secret path (both removed at F3/L1).
 
 Required — HF Spaces disk is ephemeral.
 
-1. neon.tech -> new project -> copy the connection string
-   (`postgresql://…?sslmode=require`). The app's async engine translates
+1. neon.tech -> new project **in `AWS us-east-1`** -> copy the connection string
+   (`postgresql://…?sslmode=require`). The region is not a detail: the Space
+   runs in AWS us-east-1 (Ashburn), and every request makes many sequential DB
+   round trips. With Neon in Singapore (~220 ms per round trip) `/auth/login`
+   took 7–9 s; co-located it is well under a second. Production moved to
+   `us-east-1` on 2026-11-21 for exactly this reason. The app's async engine translates
    `sslmode` for asyncpg automatically; paste it verbatim.
 2. Run migrations against it once (and after any future migration):
    ```bash
@@ -76,7 +80,7 @@ Mark secrets as **Secret**.
 | `CLERK_ISSUER` | `https://<slug>.clerk.accounts.dev` | **required** |
 | `CLERK_AUTHORIZED_PARTIES` | the live frontend origin(s), comma-sep (`https://alphadesk.ishanavasthi.in`) | **required — unset ⇒ 503 on every auth** |
 | `ALPHADESK_OPERATOR_EMAIL` | your Clerk sign-in email | one-off: adopts pre-F3 `local` snapshot history to your account on first sign-in; unset ⇒ adoption never runs |
-| `CRON_SECRET` | `openssl rand -base64 32` | secret; guards `POST /internal/snapshot|prune`; also a **GitHub Actions secret** |
+| `CRON_SECRET` | `openssl rand -base64 32` | secret; guards `POST /internal/snapshot|amfi-ingest|prune`; also a **GitHub Actions secret** |
 | `OPENAI_API_KEY` | your OpenAI key | secret; the portfolio AI overview (A1). Set a provider-side budget cap in the OpenAI dashboard |
 | `GROQ_API_KEY` | your Groq key | secret; the Lab / research agents |
 | `NVIDIA_API_KEY` | your NIM key (`nvapi-…`) | secret; only needed when a family names `provider=nvidia` |
@@ -84,6 +88,7 @@ Mark secrets as **Secret**.
 | `ANTHROPIC_API_KEY` | your Anthropic key (`sk-ant-…`) | secret; only needed when a family names `provider=anthropic` |
 | `ANTHROPIC_WORKSPACE_ID` | `wrkspc_…` | only for an Anthropic key **not** scoped to a workspace — sent as `anthropic-workspace-id`; without it such a key is refused (400) |
 | `IND_MONEY_MCP_URL` | `https://mcp.indmoney.com/mcp` | the MCP server |
+| `IND_MONEY_MCP_SESSION_REUSE` | leave unset | optional kill switch: `0` makes every tool call open and close its own MCP session again (6 HTTP requests per call instead of 1). Only for an IND Money server that misbehaves with reused sessions |
 | `IND_MONEY_AUTH_REDIRECT` | `https://<user>-alphadesk.hf.space/auth/callback` | **critical** — exact public backend URL |
 | `CORS_ALLOW_ORIGINS` | `https://alphadesk.ishanavasthi.in,https://<your-vercel>.vercel.app` | comma-separated frontend origins |
 | `FRONTEND_BASE_URL` | `https://alphadesk.ishanavasthi.in` | optional — where `/auth/callback` sends the browser after linking. Defaults to the **first** `CORS_ALLOW_ORIGINS` entry, so set it only when that first entry is not the site users are on. Unset *and* no CORS origins ⇒ the callback renders its standalone page instead of redirecting (local single-tenant dev) |
@@ -188,13 +193,23 @@ Vercel -> Domains -> add `alphadesk.ishanavasthi.in`; add the DNS record; then
 ensure that exact origin is in the backend `CORS_ALLOW_ORIGINS` **and**
 `CLERK_AUTHORIZED_PARTIES`.
 
-## 5. Snapshots — GitHub Actions
+## 5. Snapshots — Cloudflare Worker (primary) + GitHub Actions (backup)
 
-`.github/workflows/snapshot.yml` calls `POST /internal/snapshot` nightly
-(23:45 IST + a retry). Needs repo **secret** `CRON_SECRET` (matching the Space)
-and repo **variable** `BACKEND_URL`. A run with no linked users is green with
-`skipped`. GitHub disables scheduled workflows after 60 days of repo inactivity
-— the staleness banner surfaces a stalled job.
+**Primary:** `infra/snapshot-cron` is a cron-only Cloudflare Worker that calls
+`POST /internal/snapshot` at 23:45 IST (retry 01:00 IST); the 01:00 retry also
+runs the AMFI fund ingest (`POST /internal/amfi-ingest`, #43, after AMFI
+publishes NAVAll.txt ~23:00 IST) and then prunes raw payloads older than 90
+days, each budget permitting (#96). It fires on the minute. Deploy and secret steps are in its `README.md`. It needs the Worker
+secret `CRON_SECRET` (matching the Space); `BACKEND_URL` is in `wrangler.jsonc`.
+
+**Backup:** `.github/workflows/snapshot.yml` runs the same crons (its `amfi`
+job mirrors the ingest on the 01:00 schedule). Needs repo
+**secret** `CRON_SECRET` (matching the Space) and repo **variable**
+`BACKEND_URL`. GitHub's schedule is best-effort and was starting runs 5–6 h late
+(#94), so a scheduled capture that starts after 06:00 IST skips itself instead
+of claiming the next day's slot. A run with no linked users is green with
+`skipped`. GitHub disables scheduled workflows after 60 days of repo inactivity;
+the staleness banner surfaces a stalled job.
 
 ## 6. Wire-up checklist (the cross-references that bite)
 
@@ -202,7 +217,8 @@ and repo **variable** `BACKEND_URL`. A run with no linked users is green with
 - `CORS_ALLOW_ORIGINS` (backend) ⊇ the live frontend origin, exact.
 - `CLERK_AUTHORIZED_PARTIES` (backend) ⊇ the live frontend origin, exact.
 - `NEXT_PUBLIC_API_URL` (frontend) = `<BACKEND_URL>`, exact.
-- `CRON_SECRET` identical on the Space and as a GitHub secret.
+- `CRON_SECRET` identical on the Space, as a GitHub secret, and as the
+  `alphadesk-snapshot-cron` Worker secret.
 
 ## 7. Verify
 

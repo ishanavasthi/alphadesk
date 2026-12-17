@@ -8,9 +8,10 @@ catch before it can happen for real.
 
 The exhaustiveness is deliberate: the test seeds `users`, `broker_links`,
 `oauth_pending`, `snapshot_days`, `snapshot_holdings`, `snapshot_raw`,
-`watchlist`, `portfolio_cache`, `manual_fds` and `holding_exclusions` — the whole
-schema (V2_PLAN §6, issue #15, card B10, #65) — plus the Lab's in-memory registries and the no-database
-watchlist fallback, then asserts each is empty for the user afterward.
+`watchlist`, `portfolio_cache`, `manual_fds`, `manual_investments`,
+`holding_exclusions` and `allocation_targets` — the whole schema (V2_PLAN §6,
+issue #15, card B10, issue #55, #65, #59) — plus the Lab's in-memory
+registries and the no-database watchlist fallback, then asserts each is empty for the user afterward.
 """
 
 from __future__ import annotations
@@ -30,9 +31,11 @@ from api import deps
 from api.main import _ACTIONS, _ANALYSES, _PAPER_WATCHLIST, _RUNS, app
 from db import crypto
 from db.models import (
+    AllocationTarget,
     BrokerLink,
     HoldingExclusion,
     ManualFd,
+    ManualInvestment,
     OAuthPending,
     PortfolioCache,
     SnapshotDay,
@@ -59,7 +62,9 @@ ALL_MODELS = (
     Watchlist,
     PortfolioCache,
     ManualFd,
+    ManualInvestment,
     HoldingExclusion,
+    AllocationTarget,
 )
 
 
@@ -167,6 +172,18 @@ async def _seed_every_table(maker: Any) -> None:
             )
         )
         session.add(
+            ManualInvestment(
+                user_id=USER,
+                kind="gold",
+                label="Family gold",
+                invested_amount=Decimal("250000.00"),
+                current_value=Decimal("400000.00"),
+                valued_on=date(2026, 8, 1),
+                created_at=_now(),
+                updated_at=_now(),
+            )
+        )
+        session.add(
             HoldingExclusion(
                 user_id=USER,
                 source="ind_money",
@@ -174,6 +191,15 @@ async def _seed_every_table(maker: Any) -> None:
                 asset_type="FD",
                 name="Fixed deposits",
                 created_at=_now(),
+            )
+        )
+        session.add(
+            AllocationTarget(
+                user_id=USER,
+                bucket_key="MF",
+                target_pct=Decimal("40.00"),
+                band_pct=Decimal("5.00"),
+                updated_at=_now(),
             )
         )
         session.add(

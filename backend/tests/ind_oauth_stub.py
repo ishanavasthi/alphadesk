@@ -40,6 +40,8 @@ class FakeBroker:
         self.registrations = 0
         self.token_status = 200
         self.token_body: dict | None = None
+        #: Raised from `/token` instead of answering: a network failure.
+        self.token_error: Exception | None = None
         self.revoke_status = 200
         self.access = "acc-1"
         self.refresh = "ref-1"
@@ -67,6 +69,8 @@ class FakeBroker:
             )
         if path == "/token":
             self.last_token_form = parse_qs(request.content.decode())
+            if self.token_error is not None:
+                raise self.token_error
             if self.token_status != 200:
                 if self.token_body is not None:
                     return httpx.Response(self.token_status, json=self.token_body)

@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -20,17 +21,26 @@ import {
   getPortfolioSummary,
   listExclusions,
   listFds,
+  listInvestments,
   restoreHolding,
-  startAuthLogin,
   type AllocationSlice,
   type BatchBucket,
+  type BatchHoldingsResponse,
+  type CapturedReading,
   type HoldingExclusion,
   type ManualFd,
+  type ManualInvestment,
   type OverviewComplete,
   type PortfolioHolding,
   type PortfolioSummary,
 } from "@/lib/api";
-import { AUTH_ENABLED } from "@/lib/auth";
+import {
+  AUTH_ENABLED,
+  IDENTITY_TIMEOUT_MS,
+  getIdentitySnapshot,
+  sessionToken,
+  subscribeIdentity,
+} from "@/lib/auth";
 import { useLinkConsent } from "@/components/consent/LinkConsent";
 import { toTrendPoints, type TrendPoint } from "@/components/portfolio/NetWorthTrend";
 import type { CaptureState } from "@/components/portfolio/PortfolioTopBar";
@@ -44,6 +54,8 @@ import { toggleAmountsHidden, useAmountsHidden } from "@/components/portfolio/pr
 import {
   ConnectGate,
   LockedState,
+  PortfolioLoadingState,
+  PortfolioStalledState,
   SourceErrorState,
   UnauthorizedState,
 } from "@/components/portfolio/states";
@@ -137,17 +149,57 @@ interface LastKnown {
 let lastKnown: LastKnown | null = null;
 
 /**
+ * Whose reading `lastKnown` is, as Clerk last reported it (issue #78).
+ *
+ * Kept beside the memory rather than inside it because it is not part of the
+ * paint: it is the guard that decides whether the paint is still this reader's
+ * to see. `null` means the load that filled the memory ran before identity was
+ * known, which is not a confirmed change and must not reset anything.
+ */
+let lastUserId: string | null = null;
+
+/**
  * Forget the instant-paint store.
  *
- * Called when a gate answers (there is nothing this reader may see), and by
- * tests that render the provider more than once in a file — a module-level
- * cache would otherwise let one test's portfolio paint inside the next one's.
+ * Called when a gate answers (there is nothing this reader may see), when a
+ * confirmed user change makes the memory somebody else's, and by tests that
+ * render the provider more than once in a file — a module-level cache would
+ * otherwise let one test's portfolio paint inside the next one's.
  */
 export function resetPortfolioMemory(): void {
   lastKnown = null;
+  lastUserId = null;
 }
 
-type Phase = "loading" | "ready" | "locked" | "unauthorized" | "connect" | "error";
+/**
+ * The remembered reading, if it is still this visitor's to see.
+ *
+ * The guards in the load effect are authoritative, but they run after the
+ * first paint. This keeps a signed-out (or different-user) remount from even
+ * seeding its state with the previous session's numbers, so there is no frame
+ * in which they could show.
+ */
+function visibleMemory(): LastKnown | null {
+  const who = getIdentitySnapshot();
+  if (who !== null && who.isLoaded && !who.isSignedIn) return null;
+  if (who?.userId && lastUserId && who.userId !== lastUserId) return null;
+  return lastKnown;
+}
+
+type Phase =
+  | "loading"
+  | "ready"
+  | "locked"
+  | "unauthorized"
+  | "connect"
+  | "error"
+  // The first read cannot proceed and nothing is painted: Clerk never finished
+  // loading, or it is signed in but handed back no token (issue #78). Retry
+  // re-runs the load instead of leaving the skeleton up forever.
+  | "stalled";
+
+/** Why the first read stalled, which picks the copy on the Retry screen. */
+type StallReason = "identity" | "token";
 
 type BucketStatus = "ok" | "unsupported" | "unverified" | "rate_limited" | "error";
 
@@ -187,11 +239,30 @@ export interface PortfolioContextValue {
   buckets: Bucket[];
   holdings: PortfolioHolding[];
   loadingHoldings: boolean;
+  /**
+   * A load is in flight while the last reading is still painted: the values on
+   * screen are real, but may be about to change. Distinct from the initial
+   * read, which has nothing to paint and renders the shell's skeleton instead.
+   */
+  revalidating: boolean;
   throttle: number | null;
   refresh: () => void;
+  /**
+   * Replace a dead link (revoked / needs_relink): starts OAuth directly.
+   *
+   * Never an unlink first (issue #80) — the stored grant is already dead, and
+   * removing it would only flip the surface to the Connect gate on the way to
+   * the same authorization screen.
+   */
+  reconnect: () => void;
   cooldown: number;
   capture: () => Promise<void>;
   captureState: CaptureState;
+  /** Today's stored reading when the reader may replace it; `null` otherwise. */
+  captureOffer: CapturedReading | null;
+  dismissCaptureOffer: () => void;
+  /** Replace today's reading. Resolves to why it was kept, or `null` on success. */
+  recapture: () => Promise<string | null>;
   /** Selected drill-down, or `null` for the whole portfolio. */
   sectorType: string | null;
   /** The sector bars to draw: never the portfolio-wide fallback under a drill-down. */
@@ -219,6 +290,12 @@ export interface PortfolioContextValue {
   fdsError: string | null;
   /** Re-read the list. Every write awaits this — the card owns no copy of a row. */
   refreshFds: () => Promise<void>;
+  /** Manually-entered non-FD holdings (issue #55), same contract as `fds`. */
+  investments: ManualInvestment[];
+  investmentsLoading: boolean;
+  investmentsNote: string | null;
+  investmentsError: string | null;
+  refreshInvestments: () => Promise<void>;
   /**
    * What the manual rows add to the net worth, or `null` when there are none.
    *
@@ -229,6 +306,8 @@ export interface PortfolioContextValue {
    * fresher of the two. Falls back to `summary.manual` before the list arrives.
    */
   manual: { total: number; count: number } | null;
+  /** The non-FD half of the same addition, from `summary.manual_investments`. */
+  manualInvestments: { total: number; count: number } | null;
   /** Holdings the reader excluded from every figure (#65's misreported FDs). */
   exclusions: HoldingExclusion[];
   /** `holdingKey(source, external_id)` of every excluded holding. */
@@ -267,19 +346,23 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   // The instant paint: a remount starts from the last successful load rather
   // than from nothing. The revalidation in the effect below is what keeps that
   // honest — this is a head start, not a substitute for reading the source.
+  // Read through `visibleMemory` so a session that already ended paints nothing.
+  const seed = visibleMemory();
   const [phase, setPhase] = useState<Phase>(
-    AUTH_ENABLED && lastKnown ? "ready" : "loading",
+    AUTH_ENABLED && seed ? "ready" : "loading",
   );
   const [errorMessage, setErrorMessage] = useState("");
+  const [stallReason, setStallReason] = useState<StallReason>("identity");
   const [summary, setSummary] = useState<PortfolioSummary | null>(
-    lastKnown?.summary ?? null,
+    seed?.summary ?? null,
   );
-  const [history, setHistory] = useState<TrendPoint[]>(lastKnown?.history ?? []);
+  const [history, setHistory] = useState<TrendPoint[]>(seed?.history ?? []);
   const [lastCapturedAt, setLastCapturedAt] = useState<string | null>(
-    lastKnown?.lastCapturedAt ?? null,
+    seed?.lastCapturedAt ?? null,
   );
-  const [buckets, setBuckets] = useState<Bucket[]>(lastKnown?.buckets ?? []);
+  const [buckets, setBuckets] = useState<Bucket[]>(seed?.buckets ?? []);
   const [loadingHoldings, setLoadingHoldings] = useState(false);
+  const [revalidating, setRevalidating] = useState(false);
   const [throttle, setThrottle] = useState<number | null>(null);
   // `fresh` is the Refresh button: it bypasses the backend cache and always
   // re-walks, so it is part of the reload identity rather than a separate ref.
@@ -297,11 +380,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const [sectorError, setSectorError] = useState<string | null>(null);
   const [sectorLoading, setSectorLoading] = useState(false);
 
-  const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
   const { begin: beginConsent, dialog: consentDialog } = useLinkConsent();
 
   const [captureState, setCaptureState] = useState<CaptureState>("idle");
+  /** Today's stored reading, offered for replacement after `already_captured`. */
+  const [captureOffer, setCaptureOffer] = useState<CapturedReading | null>(null);
 
   const [overview, setOverview] = useState<OverviewComplete | null>(null);
 
@@ -312,6 +396,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   const [fdsLoading, setFdsLoading] = useState(AUTH_ENABLED);
   const [fdsNote, setFdsNote] = useState<string | null>(null);
   const [fdsError, setFdsError] = useState<string | null>(null);
+
+  // Manual investments (issue #55). Same shape and reasons as the FD list:
+  // one cheap database read, re-read after every write.
+  const [investments, setInvestments] = useState<ManualInvestment[]>([]);
+  const [investmentsLoading, setInvestmentsLoading] = useState(AUTH_ENABLED);
+  const [investmentsNote, setInvestmentsNote] = useState<string | null>(null);
+  const [investmentsError, setInvestmentsError] = useState<string | null>(null);
 
   // Excluded holdings. One cheap database read like the FD list, re-read after
   // every write so the set on screen is always the server's.
@@ -355,6 +446,12 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       const reason = params.get("reason") ?? "";
       setConnectError(LINK_FAILURES[reason] ?? LINK_FAILURES.failed);
     }
+    // A successful return means the grant was just replaced. Whatever is
+    // remembered from before the round trip described the dead one, so forget
+    // it before the first load reads the memory: otherwise the dashboard
+    // instant-paints the stale "access revoked" summary for one frame
+    // (issue #80). The backend has already evicted its own caches.
+    if (outcome === "connected") resetPortfolioMemory();
     params.delete("ind");
     params.delete("reason");
     const rest = params.toString();
@@ -364,6 +461,15 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       window.location.pathname + (rest ? `?${rest}` : ""),
     );
   }, []);
+
+  // Who Clerk says this is, where a plain module can see it (issue #78).
+  // `null` means there is no Clerk bridge in this build (flag off, tests):
+  // nothing to wait for, and nothing to gate on.
+  const identity = useSyncExternalStore(
+    subscribeIdentity,
+    getIdentitySnapshot,
+    getIdentitySnapshot,
+  );
 
   useEffect(() => {
     // Flag off there is no credential this build can send, so it is locked.
@@ -375,6 +481,39 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    const who = identity;
+    const identityResolved = who === null || who.isLoaded;
+
+    // A confirmed sign-out is a gate, not a wait: a signed-out tab must never
+    // keep showing the previous session's holdings (pinned by the instant-paint
+    // tests). Checked before anything can paint past it.
+    if (who !== null && who.isLoaded && !who.isSignedIn) {
+      resetPortfolioMemory();
+      setRevalidating(false);
+      setPhase("unauthorized");
+      return;
+    }
+    // A different person's reading is not this person's to paint. Only a
+    // *confirmed* change resets: a userId that is merely not known yet does not,
+    // or the sign-in itself would throw away the memory it is meant to reuse.
+    if (who?.userId && lastUserId && who.userId !== lastUserId) {
+      resetPortfolioMemory();
+    }
+    // Clerk has not said who this is yet. Keep whatever memory painted (the
+    // state initialisers already seeded it) and send no request that could only
+    // go out tokenless. Identity is a dependency, so this re-runs when it lands.
+    if (!identityResolved) {
+      setRevalidating(false);
+      // ...but not forever. With nothing painted, a Clerk that never loads
+      // would leave the skeleton up indefinitely; past the timeout show a
+      // Retry instead. A painted reading stays painted (functional update).
+      const timer = setTimeout(() => {
+        setStallReason("identity");
+        setPhase((current) => (current === "loading" ? "stalled" : current));
+      }, IDENTITY_TIMEOUT_MS);
+      return () => clearTimeout(timer);
+    }
+
     setCooldown(REFRESH_COOLDOWN_S);
     const controller = new AbortController();
     aborter.current?.abort();
@@ -382,6 +521,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     const { signal } = controller;
     // Refresh is a deliberate re-read, so it never paints from memory.
     const memory = reload.fresh ? null : lastKnown;
+    // A load with a real reading still on screen is a revalidation, not an
+    // initial read: the values stay up and only the "updating" cue changes.
+    setRevalidating(memory !== null);
 
     const run = async () => {
       setThrottle(null);
@@ -421,6 +563,18 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           }
         }
       };
+      // When nothing is remembered (or on Refresh) the holdings walk is certain,
+      // so it goes out *with* the summary instead of one full browser↔backend
+      // round trip after it: the backend works out the bucket list itself, and
+      // the two requests share one source read of the snapshot there. Its result
+      // is only ever applied after the summary succeeds — a gate (signed out,
+      // unlinked, locked) still wins and the early response is dropped unread.
+      const earlyHoldings =
+        memory === null
+          ? timed("holdings/all", getPortfolioHoldingsAll(signal, reload.fresh))
+          : null;
+      // Never an unhandled rejection: the gate path below may not read it.
+      earlyHoldings?.catch(() => undefined);
       const [summaryOutcome, historyOutcome] = await Promise.allSettled([
         timed("summary", getPortfolioSummary(signal, reload.fresh)),
         timed("history", getPortfolioHistory(HISTORY_DAYS, signal)),
@@ -437,8 +591,27 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           resetPortfolioMemory();
           setPhase("locked");
         } else if (failure.code === "unauthorized") {
-          resetPortfolioMemory();
-          setPhase("unauthorized");
+          // Issue #78: a 401 is only a statement about the reader when the
+          // request actually carried a token. Pre-token (Clerk still
+          // hydrating, the token getter not registered yet) it says nothing
+          // about them: keep the memory and wait for identity, which is a
+          // dependency, instead of wiping a portfolio that was just on screen.
+          const token = await sessionToken();
+          if (signal.aborted) return;
+          if (token === null) {
+            if (lastKnown !== null) {
+              setPhase("ready");
+            } else {
+              // No memory and no token: nothing will re-run this on its own
+              // when identity has already landed, so offer a Retry rather than
+              // a skeleton that never resolves.
+              setStallReason("token");
+              setPhase("stalled");
+            }
+          } else {
+            resetPortfolioMemory();
+            setPhase("unauthorized");
+          }
         } else if (failure.code === "not_linked") {
           resetPortfolioMemory();
           setPhase("connect");
@@ -446,6 +619,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           setErrorMessage(failure.message || "The portfolio source could not be read.");
           setPhase("error");
         }
+        setRevalidating(false);
         return;
       }
       snapshot = summaryOutcome.value;
@@ -486,6 +660,7 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
           setLoadingHoldings,
           setThrottle,
           reload.fresh,
+          earlyHoldings,
         );
       }
       if (signal.aborted) return;
@@ -496,6 +671,10 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
         lastCapturedAt: capturedAt,
         fetchedAt: Date.now(),
       };
+      // Remember whose reading this is, so the next identity check can tell a
+      // same-user return from a different person using the same tab.
+      lastUserId = who?.userId ?? null;
+      setRevalidating(false);
     };
 
     void run();
@@ -503,7 +682,9 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       controller.abort();
       sectorAborter.current?.abort();
     };
-  }, [reload]);
+    // Identity is a dependency on purpose: a pre-token 401 cannot retry itself,
+    // and this is the only thing that changes when the token becomes available.
+  }, [reload, identity]);
 
   /**
    * Re-read the manual FD list (card B10).
@@ -540,6 +721,40 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refreshFds();
   }, [reload, refreshFds]);
+
+  /**
+   * Re-read the manual investment list (issue #55).
+   *
+   * The same contract as `refreshFds`: every write ends here, so what the card
+   * shows is the server's rows and never an optimistic copy. A failure is shown
+   * in the card, never as a page failure.
+   */
+  const refreshInvestments = useCallback(async () => {
+    if (!AUTH_ENABLED) return;
+    setInvestmentsLoading(true);
+    try {
+      const payload = await listInvestments();
+      setInvestments(payload.investments ?? []);
+      setInvestmentsNote(payload.note ?? null);
+      setInvestmentsError(null);
+    } catch (err) {
+      const failure = err as PortfolioError;
+      // A backend older than this card has no such route: that is "no rows",
+      // not a fault worth alarming the reader about.
+      setInvestments([]);
+      setInvestmentsError(
+        failure.status === 404
+          ? null
+          : failure.message || "Your manual investments could not be read.",
+      );
+    } finally {
+      setInvestmentsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshInvestments();
+  }, [reload, refreshInvestments]);
 
   const refreshExclusions = useCallback(async () => {
     if (!AUTH_ENABLED) return;
@@ -630,6 +845,17 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
 
   // Refresh is the one read that is *always* a real one: it skips the painted
   // memory, sends `fresh=1` past the backend's cache, and re-walks every bucket.
+  /**
+   * Retry a stalled first read (issue #78). Back to the skeleton and re-run the
+   * load: not `fresh`, since there is no cache to bypass and no cooldown to
+   * respect when nothing was read. An identity stall restarts the wait (and its
+   * timeout); a token stall asks Clerk for a token again.
+   */
+  const retry = useCallback(() => {
+    setPhase("loading");
+    setReload((current) => ({ key: current.key + 1, fresh: false }));
+  }, []);
+
   const refresh = useCallback(
     () => setReload((current) => ({ key: current.key + 1, fresh: true })),
     [],
@@ -642,19 +868,31 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
    * owed an answer. It walks every bucket the snapshot reports, paced, so this
    * takes seconds — which is why the label says "Capturing…" instead of a bare
    * spinner. A day that already has a row comes back `already_captured`, and the
-   * label says exactly that rather than pretending to have done work.
+   * label says exactly that rather than pretending to have done work — while
+   * the stored reading is offered for replacement (`captureOffer`), because the
+   * source's freshness is not the clock's: IND Money serves a stale bank
+   * balance until it is refreshed in their app.
    */
+  const reloadHistory = useCallback(async () => {
+    const captured = await getPortfolioHistory(HISTORY_DAYS);
+    const points = toTrendPoints(captured.points);
+    setHistory(points);
+    setLastCapturedAt(captured.last_captured_at);
+    if (lastKnown) {
+      lastKnown = { ...lastKnown, history: points, lastCapturedAt: captured.last_captured_at };
+    }
+  }, []);
+
   const capture = useCallback(async () => {
     setCaptureState("busy");
     try {
       const result = await capturePortfolioSnapshot();
       if (result.status === "captured") {
         setCaptureState("done");
-        const captured = await getPortfolioHistory(HISTORY_DAYS);
-        setHistory(toTrendPoints(captured.points));
-        setLastCapturedAt(captured.last_captured_at);
+        await reloadHistory();
       } else if (result.status === "already_captured") {
         setCaptureState("existing");
+        setCaptureOffer(result.existing ?? { total_value: "", captured_at: null });
       } else if (result.status === "in_flight") {
         // Opening this page starts a capture when today's row is missing, so
         // pressing the button a second later legitimately finds one running.
@@ -670,7 +908,37 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     } catch {
       setCaptureState("failed");
     }
-  }, []);
+  }, [reloadHistory]);
+
+  /**
+   * Replace today's reading with a fresh one — the offer above, accepted.
+   *
+   * Resolves to a sentence for the dialog when the earlier reading was kept
+   * (the source could not be read, or only partly), and to `null` on success.
+   */
+  const recapture = useCallback(async (): Promise<string | null> => {
+    setCaptureState("busy");
+    try {
+      const result = await capturePortfolioSnapshot(undefined, true);
+      if (result.status === "recaptured" || result.status === "captured") {
+        setCaptureState(result.status === "recaptured" ? "replaced" : "done");
+        setCaptureOffer(null);
+        await reloadHistory();
+        return null;
+      }
+      setCaptureState("idle");
+      if (result.status === "in_flight") {
+        return "A capture is already running. Try again in a moment.";
+      }
+      if (result.reason === "partial_recapture") {
+        return "Some holdings could not be read just now, so today's complete earlier reading was kept. Try again in a minute.";
+      }
+      return "IND Money could not be read just now, so today's earlier reading was kept.";
+    } catch {
+      setCaptureState("idle");
+      return "The snapshot could not be replaced. Today's earlier reading was kept.";
+    }
+  }, [reloadHistory]);
 
   /**
    * Return the button to "Capture snapshot" a few seconds after it settles.
@@ -686,21 +954,21 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     return () => clearTimeout(timer);
   }, [captureState]);
 
-  const runConnect = useCallback(async () => {
-    setConnectBusy(true);
-    setConnectError(null);
-    try {
-      const url = await startAuthLogin();
-      window.location.href = url;
-    } catch (err) {
-      setConnectError((err as Error).message);
-      setConnectBusy(false);
-    }
+  // The OAuth URL is prefetched by the consent screen; agreeing navigates to it.
+  const runConnect = useCallback((url: string) => {
+    window.location.href = url;
   }, []);
 
   // The Connect button routes through the link-time consent screen (card L1) —
   // there is no path to `/auth/login` here that skips it.
   const connect = useCallback(() => beginConsent(runConnect), [beginConsent, runConnect]);
+  // A dead link reconnects through the same consent screen, worded as a
+  // replacement (issue #80). No unlink is sent: the row is overwritten by the
+  // callback.
+  const reconnect = useCallback(
+    () => beginConsent(runConnect, "reconnect"),
+    [beginConsent, runConnect],
+  );
 
   /**
    * Switch the sector card to one asset type (or back to the whole portfolio).
@@ -787,6 +1055,22 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
     }
     return null;
   }, [fds, fdsLoading, summary]);
+
+  // The non-FD half, same rule: the rows in hand beat the summary fetched at load.
+  const manualInvestments = useMemo<{ total: number; count: number } | null>(() => {
+    if (investments.length) {
+      const total = investments.reduce(
+        (sum, investment) => sum + (num(investment.current_value) ?? 0),
+        0,
+      );
+      return { total, count: investments.length };
+    }
+    const block = summary?.manual_investments;
+    if (investmentsLoading && block && block.count > 0) {
+      return { total: num(block.total) ?? 0, count: block.count };
+    }
+    return null;
+  }, [investments, investmentsLoading, summary]);
   // Never the whole-portfolio fallback while a drill-down is selected: that
   // would print portfolio-wide sectors under a "Within <asset type>" heading.
   const sectorSource =
@@ -803,11 +1087,16 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
             buckets,
             holdings,
             loadingHoldings,
+            revalidating,
             throttle,
             refresh,
+            reconnect,
             cooldown,
             capture,
             captureState,
+            captureOffer,
+            dismissCaptureOffer: () => setCaptureOffer(null),
+            recapture,
             sectorType,
             sectorSource,
             sectorError,
@@ -823,7 +1112,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
             fdsNote,
             fdsError,
             refreshFds,
+            investments,
+            investmentsLoading,
+            investmentsNote,
+            investmentsError,
+            refreshInvestments,
             manual,
+            manualInvestments,
             exclusions,
             excludedKeys,
             exclusionsNote,
@@ -843,11 +1138,15 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       buckets,
       holdings,
       loadingHoldings,
+      revalidating,
       throttle,
       refresh,
+      reconnect,
       cooldown,
       capture,
       captureState,
+      captureOffer,
+      recapture,
       sectorType,
       sectorSource,
       sectorError,
@@ -862,7 +1161,13 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
       fdsNote,
       fdsError,
       refreshFds,
+      investments,
+      investmentsLoading,
+      investmentsNote,
+      investmentsError,
+      refreshInvestments,
       manual,
+      manualInvestments,
       exclusions,
       excludedKeys,
       exclusionsNote,
@@ -880,18 +1185,17 @@ export function PortfolioProvider({ children }: { children: ReactNode }) {
   if (phase === "connect") {
     return (
       <>
-        <ConnectGate onConnect={connect} busy={connectBusy} error={connectError} />
+        <ConnectGate onConnect={connect} error={connectError} />
         {consentDialog}
       </>
     );
   }
   if (phase === "error") return <SourceErrorState message={errorMessage} onRetry={refresh} />;
+  if (phase === "stalled") return <PortfolioStalledState reason={stallReason} onRetry={retry} />;
   if (phase === "loading" || !value) {
-    return (
-      <div className="pt-24 text-center text-[13px] text-muted-foreground">
-        Reading your portfolio…
-      </div>
-    );
+    // Never the bare centered line again: the shell stays shaped around a
+    // skeleton while the first read is in flight (issue #78, phase 2).
+    return <PortfolioLoadingState />;
   }
 
   return <PortfolioContext.Provider value={value}>{children}</PortfolioContext.Provider>;
@@ -918,6 +1222,8 @@ async function loadHoldings(
   setLoadingHoldings: (value: boolean) => void,
   setThrottle: (value: number | null) => void,
   fresh = false,
+  /** The batch, already requested alongside the summary (first load / Refresh). */
+  inFlight: Promise<BatchHoldingsResponse> | null = null,
 ): Promise<Bucket[]> {
   const wanted = new Map<string, { label: string; value: number | null }>();
   for (const slice of snapshot.by_asset_type) {
@@ -957,9 +1263,11 @@ async function loadHoldings(
 
   setLoadingHoldings(true);
   let byType = new Map<string, BatchBucket>();
+  let batches: BatchBucket[] = [];
   try {
-    const response = await getPortfolioHoldingsAll(signal, fresh);
+    const response = await (inFlight ?? getPortfolioHoldingsAll(signal, fresh));
     if (signal.aborted) return [];
+    batches = response.buckets;
     byType = new Map(response.buckets.map((bucket) => [bucket.asset_type, bucket]));
   } catch (err) {
     // The whole batch failed (the summary already gated, so this is the
@@ -982,6 +1290,23 @@ async function loadHoldings(
     if (!batch) return toBucket(assetType, meta, "error", [], null);
     return toBucket(assetType, meta, batch.status, batch.holdings, batch.retry_after);
   });
+  // Buckets the snapshot never reported but the backend returned anyway: they
+  // carry only manual rows (gold, unlisted equity, "other"…), which count
+  // toward net worth and so must appear in the table too (issue #55).
+  for (const batch of batches) {
+    if (wanted.has(batch.asset_type) || !batch.holdings.length) continue;
+    const label =
+      batch.asset_type === "UNKNOWN" ? "Other manual holdings" : typeLabel(batch.asset_type);
+    walked.push(
+      toBucket(
+        batch.asset_type,
+        { label, value: null },
+        batch.status,
+        batch.holdings,
+        batch.retry_after,
+      ),
+    );
+  }
   if (signal.aborted) return [];
   const throttled = walked.filter((bucket) => bucket.status === "rate_limited");
   setThrottle(

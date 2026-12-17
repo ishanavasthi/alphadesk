@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { ArrowRight, KeyRound, Loader2 } from "lucide-react";
+import { ArrowRight } from "lucide-react";
 
 import { useIndMoney } from "@/components/AuthProvider";
 import { ResultsDashboard } from "@/components/lab/ResultsDashboard";
@@ -20,12 +20,11 @@ const PIPELINE = ["Scanner", "Research", "Analyst", "Risk Manager", "Execution"]
 export default function LabHome() {
   const [query, setQuery] = useState("");
   const [submitted, setSubmitted] = useState<string | null>(null);
-  const { authed, busy, connect } = useIndMoney();
+  const { authed, needsReconnect } = useIndMoney();
 
   // Every agent is fed by the IND Money MCP, so a query run while logged out can
   // only return an empty "0 candidates" pipeline. Gate the form instead.
   const connected = authed === true;
-  const checking = authed === null;
 
   function run(q: string) {
     const trimmed = q.trim();
@@ -119,16 +118,21 @@ export default function LabHome() {
       {/* Re-attach: a run started in this session survives a trip to /portfolio */}
       <ResumeRunCard />
 
-      {/* Connection gate — the desk has no market data until IND Money is linked */}
-      {!connected ? (
-        <div className="mt-4 flex flex-col gap-3">
-          <EmptyCallout icon={checking ? "◌" : "⚿"}>
-            {checking ? (
+      {/* Connection gate (issue #77): explanation only. The top bar owns the
+          single Connect (or, for a dead link, Reconnect) action and the checking
+          status, so the desk never asks twice. The reason matters more than a
+          second button: without a link the whole pipeline has no market data and
+          the scan returns 0 candidates. */}
+      {authed === false ? (
+        <div className="mt-4">
+          <EmptyCallout icon="⚿">
+            {needsReconnect ? (
               <>
                 <b className="font-semibold text-foreground">
-                  Checking your IND Money connection.
+                  IND Money access needs to be renewed.
                 </b>{" "}
-                Confirming the backend still holds a valid session…
+                The saved connection was revoked or can no longer be read. Reconnect
+                from the top bar to restore the Lab.
               </>
             ) : (
               <>
@@ -137,18 +141,6 @@ export default function LabHome() {
               </>
             )}
           </EmptyCallout>
-          {!checking ? (
-            <div>
-              <Button variant="accent" onClick={connect} disabled={busy}>
-                {busy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <KeyRound className="h-3.5 w-3.5" />
-                )}
-                Connect IND Money
-              </Button>
-            </div>
-          ) : null}
         </div>
       ) : null}
     </main>

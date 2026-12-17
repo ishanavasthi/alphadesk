@@ -231,6 +231,30 @@ describe("withAuth", () => {
     expect(await withAuth(headers)).toBe(headers);
   });
 
+  it("gives up on a getToken that never answers", async () => {
+    setFlag("true");
+    const { SESSION_TOKEN_TIMEOUT_MS, setSessionTokenGetter, sessionToken } = await import(
+      "@/lib/auth"
+    );
+    // A Clerk that hangs must not hold every request (and the portfolio's
+    // first read) forever; past the timeout the request goes out tokenless.
+    vi.useFakeTimers();
+    try {
+      setSessionTokenGetter(() => new Promise(() => {}));
+      let settled: string | null | undefined;
+      void sessionToken().then((token) => {
+        settled = token;
+      });
+
+      await vi.advanceTimersByTimeAsync(SESSION_TOKEN_TIMEOUT_MS - 1);
+      expect(settled).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("survives a getter that throws", async () => {
     setFlag("true");
     const { setSessionTokenGetter, sessionToken, withAuth } = await import("@/lib/auth");

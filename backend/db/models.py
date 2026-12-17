@@ -22,12 +22,24 @@
                        first user-authored rows in the schema, kept because the
                        source's FD reporting is unreliable and an FD's value is
                        computed from its terms rather than quoted.
+    manual_investments other holdings the user entered by hand (issue #55):
+                       gold, unlisted equity, property, EPF elsewhere… whose
+                       value only the user can state.
     holding_exclusions source holdings the user excluded from every figure
                        (#65's misreported FDs), applied at read time.
+    allocation_targets the user's target share per allocation bucket, and the
+                       band each bucket may drift within (issue #59).
+    fund_reference     our own mutual-fund reference data (AMFI): scheme code,
+                       ISINs, name, AMC, raw + normalized category, plan and
+                       option. Cross-user market data, not a person's row.
+    fund_nav           the dated NAV history per scheme, appended by the daily
+                       AMFI file (and seeded once from mfapi.in). Also
+                       cross-user.
 
 **Cascade semantics.** `broker_links.user_id`, `oauth_pending.user_id`,
-`snapshot_days.user_id`, `watchlist.user_id`, `manual_fds.user_id` and
-`holding_exclusions.user_id` are
+`snapshot_days.user_id`, `watchlist.user_id`, `manual_fds.user_id`,
+`manual_investments.user_id`,
+`holding_exclusions.user_id` and `allocation_targets.user_id` are
 declared `ON DELETE CASCADE` *at the FK level*, as are
 `snapshot_holdings.snapshot_id` and `snapshot_raw.snapshot_id`. Deleting a
 `users` row therefore wipes every dependent row — including the user's entire
@@ -35,6 +47,13 @@ net-worth history, paper watchlist and manual deposits — inside Postgres. A
 later "delete my data" card relies on that being a schema guarantee rather than
 an ORM-relationship convention: a raw `DELETE FROM users` from psql or a
 migration is just as safe as an ORM `session.delete(user)`.
+
+`fund_reference` and `fund_nav` are the deliberate exception: they are
+**cross-user market data**, not anybody's rows, so they carry no `user_id` and
+are not in the cascade. Deleting an account must leave them untouched (a test
+pins it) — one person's erasure cannot be allowed to delete AMFI's NAV history
+for everyone else.
+
 
 Every `*_enc` column is an opaque Fernet token — see `db.crypto`. Never select
 one into a log line.
@@ -435,6 +454,63 @@ class ManualFd(SQLModel, table=True):
 
 
 # --------------------------------------------------------------------------- #
+# Other manually entered holdings (issue #55)
+# --------------------------------------------------------------------------- #
+class ManualInvestment(SQLModel, table=True):
+    """One holding the user typed in themselves that is not a fixed deposit.
+
+    The complement of :class:`ManualFd`, and deliberately a separate table from
+    it. An FD's value is **computed** from its terms; everything here (physical
+    gold, unlisted shares, property, an EPF account held elsewhere) has no terms
+    to compute from, so its value is a figure only the user can state. Forcing
+    both shapes into one table would make every FD column nullable and every
+    read branch on a discriminator, for no gain over two honest tables that
+    share the same `source="manual"` identity and the same `Holding` bridge.
+
+    Nothing derived is stored: ``invested_amount`` is the cost basis the user
+    chose to record (``NULL`` when unknown, never ``0``), and P&L is re-derived
+    from the two numbers on every read through `portfolio.models.derive_pnl`.
+
+    **No Fernet**, for the same reason as `ManualFd`: this is user-owned
+    financial reference data, not a credential, and encryption would make it
+    unsummable.
+
+    `user_id` cascades from `users`, so L1's delete-my-data needs no code here.
+    """
+
+    __tablename__ = "manual_investments"
+
+    #: Server-generated uuid4 hex. `(source, external_id)` is M1's identity pair
+    #: in the Holding bridge, with this id as the external_id.
+    id: str = Field(default_factory=lambda: uuid4().hex, primary_key=True, max_length=32)
+    user_id: str = Field(
+        foreign_key="users.id",
+        ondelete="CASCADE",
+        index=True,
+        max_length=255,
+    )
+    #: The manual class, e.g. ``gold``, ``epf``, ``real_estate``. A plain string:
+    #: `services.manual_investment` owns the vocabulary and maps it onto M1's
+    #: `AssetType`, so adding a class is a code change, not a migration.
+    kind: str = Field(max_length=32)
+    #: What the user calls it. Their label, never normalized.
+    label: str = Field(max_length=120)
+    #: What it cost, when the user knows. ``NULL`` means unknown — never ``0``
+    #: (M1 rule 2: a zero fed into P&L fabricates a 100% gain).
+    invested_amount: Decimal | None = Field(
+        default=None, sa_column=_money_column(nullable=True)
+    )
+    #: What it is worth, as the user states it. The one number this row exists
+    #: for, and AlphaDesk never re-prices it behind their back.
+    current_value: Decimal = Field(sa_column=_money_column())
+    #: The day `current_value` was true, in the user's own terms. The honest
+    #: answer to "how current is this number" is this date, not the row's mtime.
+    valued_on: date = Field(sa_column=Column(Date, nullable=False))
+    created_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
+# --------------------------------------------------------------------------- #
 # Holdings the user excluded from every figure
 # --------------------------------------------------------------------------- #
 class HoldingExclusion(SQLModel, table=True):
@@ -470,10 +546,143 @@ class HoldingExclusion(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
 
 
+# --------------------------------------------------------------------------- #
+# Allocation targets (issue #59)
+# --------------------------------------------------------------------------- #
+class AllocationTarget(SQLModel, table=True):
+    """One bucket's target share of the portfolio, set by the user.
+
+    The bucket vocabulary is the snapshot's own: `bucket_key` is an
+    `AssetType` value, the same string `snapshot_holdings.asset_type` and the
+    dashboard's allocation slices use. Nothing here invents a taxonomy.
+
+    `target_pct` is a share of the readable portfolio in percent (``40`` is
+    40%). `band_pct` is how far the bucket may drift from it before it is an
+    alert; NULL means the reader left it at `services.allocation_targets`'
+    default rather than that there is no band.
+
+    `UNIQUE (user_id, bucket_key)` makes the set a set: one target per bucket,
+    and a PUT replaces it wholesale rather than accumulating rows. `user_id`
+    is a FK onto `users` with `ON DELETE CASCADE`, so L1's delete-my-data
+    removes a person's targets inside Postgres with every other user-keyed
+    table and needs no code of its own.
+    """
+
+    __tablename__ = "allocation_targets"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id", "bucket_key", name="uq_allocation_targets_user_bucket"
+        ),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    user_id: str = Field(
+        foreign_key="users.id",
+        ondelete="CASCADE",
+        index=True,
+        max_length=255,
+    )
+    bucket_key: str = Field(max_length=32)
+    #: (5, 2) holds 0.00-100.00 with the two decimals a percentage is read at.
+    target_pct: Decimal = Field(sa_column=Column(Numeric(5, 2), nullable=False))
+    band_pct: Decimal | None = Field(
+        default=None, sa_column=Column(Numeric(5, 2), nullable=True)
+    )
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
+# --------------------------------------------------------------------------- #
+# Mutual-fund reference data (issue #43, card B4)
+# --------------------------------------------------------------------------- #
+class FundReference(SQLModel, table=True):
+    """One mutual-fund scheme, as AMFI's daily NAV file describes it.
+
+    **Cross-user market data, not a person's row.** There is no `user_id` here
+    and no FK into `users`, and `DELETE /account` deliberately does not touch
+    this table: erasing one person must not erase the fund universe everyone
+    else is grouped against. It is public reference data (scheme code, ISIN,
+    name, AMC, SEBI category, plan, option) refreshed by the daily AMFI ingest.
+
+    `scheme_code` is AMFI's own identifier and the primary key. It is stored as
+    text, not an integer: it is an opaque identifier that is only ever compared
+    or put in a URL, never summed, and text cannot lose a leading zero.
+
+    `category_raw` is the section header exactly as AMFI wrote it (the text
+    inside `Open Ended Schemes(...)`), and `category_normalized` is the SEBI
+    bucket from the maintained map in `services.amfi`. **NULL there means
+    "unmapped", never "no category"** — the ingest logs it loudly and the
+    raw value is always kept, so a new AMFI header is visible rather than
+    silently folded into a wrong bucket.
+
+    `plan` / `option` come from AMFI's own columns when present and are derived
+    from the scheme name otherwise. The ISINs are the exact join keys a
+    holdings row can match on.
+    """
+
+    __tablename__ = "fund_reference"
+
+    scheme_code: str = Field(primary_key=True, max_length=32)
+    #: `ISIN Div Payout/ISIN Growth` — the growth-plan ISIN. Indexed: it is one
+    #: of the two exact join keys from a holdings row to a scheme.
+    isin_growth: str | None = Field(default=None, max_length=32, index=True)
+    #: `ISIN Div Reinvestment` — also a join key, so also indexed.
+    isin_reinvestment: str | None = Field(default=None, max_length=32, index=True)
+    scheme_name: str = Field(sa_column=Column(Text, nullable=False))
+    amc: str = Field(max_length=255, index=True)
+    category_raw: str = Field(sa_column=Column(Text, nullable=False))
+    category_normalized: str | None = Field(default=None, max_length=255, index=True)
+    plan: str | None = Field(default=None, max_length=32, index=True)
+    option: str | None = Field(default=None, max_length=64)
+    #: Last AMFI file that carried this scheme. Rows are never deleted by the
+    #: ingest: a scheme that leaves the file is still a real historical fund.
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
+class FundNav(SQLModel, table=True):
+    """One dated NAV for one scheme.
+
+    **Cross-user market data, not a person's row** (see `FundReference`).
+    `UNIQUE (scheme_code, nav_date)` makes the daily append an upsert: re-running
+    the same file is a no-op, a corrected NAV replaces the old one, and history
+    can only grow one row per scheme per day.
+
+    `nav_date` is the **row's own** date from the AMFI file, never the file's
+    date and never "today": dead schemes stay in the file for years (scheme
+    128954 carried 05-May-2020), and dating their NAV from the run would render a
+    five-year-old price as today's.
+
+    Deliberately **no FK to `fund_reference`**: this is append-only history that
+    cannot be re-acquired, and a cascade from a rebuildable reference table would
+    be able to erase it. The two are joined by `scheme_code` when a caller needs
+    the metadata.
+
+    `source` records where a point came from: `amfi` for the daily file (the
+    source of record) or `mfapi` for the one-time history backfill.
+    """
+
+    __tablename__ = "fund_nav"
+    __table_args__ = (
+        UniqueConstraint("scheme_code", "nav_date", name="uq_fund_nav_scheme_date"),
+    )
+
+    id: int | None = Field(default=None, primary_key=True)
+    scheme_code: str = Field(max_length=32)
+    #: The row's own date, authoritative. Indexed on its own for the
+    #: cross-scheme range queries a category average makes.
+    nav_date: date = Field(sa_column=Column(Date, nullable=False, index=True))
+    nav: Decimal = Field(sa_column=Column(Numeric(18, 6), nullable=False))
+    source: str = Field(default="amfi", max_length=16)
+    updated_at: datetime = Field(default_factory=utcnow, sa_column=_ts_column())
+
+
 __all__ = [
+    "AllocationTarget",
     "BrokerLink",
+    "FundNav",
+    "FundReference",
     "HoldingExclusion",
     "ManualFd",
+    "ManualInvestment",
     "OAuthPending",
     "PortfolioCache",
     "SQLModel",

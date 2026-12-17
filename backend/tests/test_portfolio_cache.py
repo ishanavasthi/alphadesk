@@ -36,7 +36,7 @@ from api.main import app
 from api.routes.internal import CRON_SECRET_ENV, CRON_SECRET_HEADER
 from api.routes import portfolio as routes
 from api.routes.portfolio import connector_for_request
-from db.models import PortfolioCache, User
+from db.models import OAuthPending, PortfolioCache, User
 from portfolio.connectors import StubConnector
 from portfolio.errors import RateLimited
 from portfolio.models import AssetType, BreakdownBy, LinkHealth
@@ -354,6 +354,41 @@ async def test_prune_drops_stale_cache_rows_and_keeps_current_ones(api: Any) -> 
     assert response.status_code == 200
     assert response.json()["cache_deleted"] == 1
     assert await _cache_rows(maker) == ["holdings:MF"]
+
+
+async def test_prune_drops_expired_oauth_pending_rows(api: Any) -> None:
+    """Abandoned Connects (and unused prefetched URLs, #92) leave login state behind.
+
+    Past the 10-minute TTL a row can never finish a login; it only holds an
+    encrypted client secret and a PKCE verifier. The nightly prune sweeps it,
+    keeps fresh ones (a login may be in flight), and reports the count without
+    dropping the fields older readers use.
+    """
+    client, maker, _ = api
+    now = datetime.now(timezone.utc)
+    async with maker() as session:
+        for state, age in (("stale", timedelta(hours=2)), ("edge", timedelta(minutes=11)), ("fresh", timedelta(minutes=2))):
+            session.add(
+                OAuthPending(
+                    state=state,
+                    user_id=USER,
+                    source="ind_money",
+                    verifier="v",
+                    redirect_uri="https://app.example/auth/callback",
+                    client_secret_enc="enc",
+                    created_at=now - age,
+                )
+            )
+        await session.commit()
+
+    response = await client.post("/internal/prune", headers=CRON_AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["oauth_pending_deleted"] == 2
+    assert {"deleted", "days", "cache_deleted"} <= body.keys()
+    async with maker() as session:
+        left = (await session.execute(select(OAuthPending.state))).scalars().all()
+    assert left == ["fresh"]
 
 
 async def test_unlink_invalidates_the_users_cache(

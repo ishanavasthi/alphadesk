@@ -67,6 +67,7 @@ from portfolio.connectors import (
     IndMoneyConnector,
     PortfolioConnector,
     StubConnector,
+    fresh_reads,
 )
 from portfolio.errors import (
     NonInrValue,
@@ -91,7 +92,7 @@ from portfolio.models import (
     derive_pnl,
     is_us_exposure,
 )
-from services import manual_fd, portfolio_cache
+from services import manual_fd, manual_investment, portfolio_cache
 from services.snapshots import (
     attributed_day,
     capture_if_missing,
@@ -309,11 +310,19 @@ def get_connector(user_id: str) -> PortfolioConnector:
     return connector
 
 
-def connector_for_request(
+async def connector_for_request(
     user_id: str = Depends(portfolio_identity),
+    session: Optional[AsyncSession] = Depends(optional_session),
 ) -> PortfolioConnector:
-    """FastAPI wiring for :func:`get_connector`. One per request, per user."""
-    return get_connector(user_id)
+    """FastAPI wiring for :func:`get_connector`. One per request, per user.
+
+    Also lets the connector hydrate any cached credential state on the
+    request's own session (`prepare`), so a cold `AuthStore` does not check out
+    a second connection just to read its row (issue #93).
+    """
+    connector = get_connector(user_id)
+    await connector.prepare(session)
+    return connector
 
 
 def connector_factory() -> Callable[[str], PortfolioConnector]:
@@ -338,8 +347,15 @@ def evict_connector(user_id: str) -> None:
     decrypted tokens. When the account is deleted the connector must go too, or a
     later request under a re-used id could be served by a stale one carrying
     credentials that no longer belong to anyone.
+
+    The user's open IND Money MCP sessions (`tools.mcp_sessions`) go with it:
+    each was opened with that user's bearer, so unlink, relink and account
+    deletion must not leave one behind.
     """
     _connectors.pop(user_id, None)
+    from tools.mcp_sessions import close_sessions
+
+    close_sessions(user_id)
 
 
 # --------------------------------------------------------------------------- #
@@ -611,6 +627,28 @@ async def _manual_holdings(
     return [_holding_json(h) for h in rows]
 
 
+async def manual_holding_models(
+    session: Optional[AsyncSession], user_id: str
+) -> list[Holding]:
+    """Both manual systems as M1 `Holding` rows, for the AI overview's metrics.
+
+    The overview computes concentration and counts from holding rows; a manual
+    holding is a holding, so leaving it out would make the narrative describe a
+    smaller portfolio than the dashboard beside it. Degrades to ``[]`` on any
+    failure for the same reason the merge above does.
+    """
+    if session is None:
+        return []
+    try:
+        return [
+            *await manual_fd.as_holdings(session, user_id),
+            *await manual_investment.as_holdings(session, user_id),
+        ]
+    except Exception:  # noqa: BLE001 - additive; never fails the overview
+        _log.warning("manual holding models unavailable", exc_info=True)
+        return []
+
+
 async def _manual_block(
     session: Optional[AsyncSession], user_id: str
 ) -> dict[str, Any]:
@@ -629,6 +667,49 @@ async def _manual_block(
         _log.warning("manual totals unavailable", exc_info=True)
         return {"total": "0", "fd_count": 0}
     return {"total": _num(total), "fd_count": count}
+
+
+async def _manual_investment_holdings(
+    session: Optional[AsyncSession], user_id: str
+) -> dict[str, list[dict[str, Any]]]:
+    """``user_id``'s non-FD manual rows, grouped by M1 asset type.
+
+    Grouped rather than listed because they merge into *many* buckets (a manual
+    EPF row belongs in the EPF bucket, gold in ``UNKNOWN``), and one database
+    read per request has to serve every bucket it touches. Never raises: like
+    the FD merge, it degrades to "no manual rows" with a warning rather than
+    taking down a holdings page the source already answered.
+    """
+    if session is None:
+        return {}
+    try:
+        rows = await manual_investment.as_holdings(session, user_id)
+    except Exception:  # noqa: BLE001 - see above
+        _log.warning("manual investment holdings unavailable", exc_info=True)
+        return {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for holding in rows:
+        grouped.setdefault(holding.asset_type.value, []).append(_holding_json(holding))
+    return grouped
+
+
+async def _manual_investment_block(
+    session: Optional[AsyncSession], user_id: str
+) -> dict[str, Any]:
+    """The summary's additive block for non-FD manual holdings.
+
+    Separate from ``manual`` on purpose: that block is B10's FD contract
+    (``total``/``fd_count``) and the FD card's fallback reads it literally.
+    Widening its meaning would make an FD figure quietly include a property.
+    """
+    if session is None:
+        return {"total": "0", "count": 0}
+    try:
+        total, count = await manual_investment.manual_total(session, user_id)
+    except Exception:  # noqa: BLE001 - additive; it never fails the page
+        _log.warning("manual investment totals unavailable", exc_info=True)
+        return {"total": "0", "count": 0}
+    return {"total": _num(total), "count": count}
 
 
 # --------------------------------------------------------------------------- #
@@ -657,7 +738,9 @@ async def summary(
 
     Card B10 adds one **additive** top-level block, ``manual``, carrying the
     total accrued value of the user's manually entered fixed deposits and how
-    many there are. It is computed per request on both paths (cache hit and
+    many there are. Issue #55 adds a second, ``manual_investments``, for the
+    user-supplied holdings whose value only they can state (gold, property, EPF
+    elsewhere…). Both are computed per request on both paths (cache hit and
     miss) and cached nowhere. Every vendor-derived field — ``net_worth``,
     ``by_asset_type``, all of it — passes through byte-identical: this module
     never recomputes the source's arithmetic, and a manual holding is a labelled
@@ -679,7 +762,11 @@ async def summary(
                 captured_at = await _last_captured_at(session, user_id)
             cached["last_captured_at"] = captured_at.isoformat() if captured_at else None
             # Manual deposits are recomputed per request and never cached (B10).
-            return {**cached, "manual": await _manual_block(session, user_id)}
+            return {
+                **cached,
+                "manual": await _manual_block(session, user_id),
+                "manual_investments": await _manual_investment_block(session, user_id),
+            }
         if session is not None:
             # Stale-while-revalidate (issue #72, phase 3): a row older than the
             # TTL but younger than `SUMMARY_STALE_MAX_SECONDS` is served
@@ -691,25 +778,52 @@ async def summary(
                 payload, fetched_at = stale
                 age = (datetime.now(timezone.utc) - fetched_at).total_seconds()
                 if age <= SUMMARY_STALE_MAX_SECONDS:
+                    # The manual blocks are read before the rewrite is
+                    # scheduled: they are independent of it, and doing them
+                    # after would hand the background task enough loop turns to
+                    # finish before the response, turning a stale read into a
+                    # live one mid-flight (what test_summary_swr pins).
+                    manual = await _manual_block(session, user_id)
+                    manual_investments = await _manual_investment_block(
+                        session, user_id
+                    )
                     schedule_summary_revalidation(user_id, connector)
                     with span(request, DB):
                         captured_at = await _last_captured_at(session, user_id)
                     payload["last_captured_at"] = (
                         captured_at.isoformat() if captured_at else None
                     )
-                    return {**payload, "manual": await _manual_block(session, user_id)}
+                    return {
+                        **payload,
+                        "manual": manual,
+                        "manual_investments": manual_investments,
+                    }
 
     try:
-        payload = await _read_summary_payload(user_id, connector, session, request)
+        # `fresh` (the Refresh button) must reach the source, never a reading
+        # the connector is sharing between this user's concurrent callers.
+        with fresh_reads(fresh):
+            payload = await _read_summary_payload(user_id, connector, session, request)
     except PortfolioSourceError as exc:
         _fail(exc)
 
     # After the cache write, deliberately: the `manual` block is per-request.
-    return {**payload, "manual": await _manual_block(session, user_id)}
+    return {
+        **payload,
+        "manual": await _manual_block(session, user_id),
+        "manual_investments": await _manual_investment_block(session, user_id),
+    }
 
 
 @router.post("/capture")
 async def capture(
+    replace: bool = Query(
+        False,
+        description=(
+            "Re-read the source and replace today's stored reading. For after the "
+            "user has refreshed a stale balance at the source."
+        ),
+    ),
     user_id: str = Depends(portfolio_identity),
     connector: PortfolioConnector = Depends(connector_for_request),
     session: Optional[AsyncSession] = Depends(optional_session),
@@ -723,7 +837,17 @@ async def capture(
     ``in_flight`` instead of making a second burst of source calls.
 
     Idempotent by construction: the day already having a row answers
-    ``already_captured``, not a duplicate.
+    ``already_captured``, not a duplicate — with the stored reading in
+    ``existing`` so the dashboard can offer to replace it.
+
+    ``?replace=1`` is that offer taken: today's reading is re-read and replaced
+    (``recaptured``, with the replaced one in ``replaced``). The source is the
+    only clock that matters here — IND Money serves a stale bank balance until
+    the user refreshes it in their app, so "the first capture of the day" is not
+    necessarily the true one. A failed read keeps the earlier reading, and a
+    partial one never replaces a complete one (``failed`` /
+    ``partial_recapture``). Only today can be recaptured: the source cannot be
+    asked about any other day.
     """
     if session is None:
         raise HTTPException(
@@ -738,16 +862,32 @@ async def capture(
     # (The fire-and-forget net in `/summary` is the opposite case and opens its
     # own, because a request-scoped session is closed by the time it runs.)
     outcome = await capture_if_missing(
-        user_id, connector=connector, session=session
+        user_id, connector=connector, session=session, replace=replace
     )
     if outcome is None:
         return {"status": "in_flight", "captured_on": None}
+    previous = (
+        {
+            "total_value": _num(outcome.previous_total),
+            "captured_at": (
+                outcome.previous_captured_at.isoformat()
+                if outcome.previous_captured_at
+                else None
+            ),
+        }
+        if outcome.previous_total is not None
+        else None
+    )
     return {
         "status": outcome.status,
         "captured_on": outcome.captured_on.isoformat(),
         "holdings": outcome.holdings,
         "reason": outcome.reason,
         "buckets_failed": [f.as_dict() for f in outcome.buckets_failed],
+        # The stored reading this call found: kept (`already_captured`, or a
+        # refused recapture) or replaced (`recaptured`).
+        "existing": previous if outcome.status != "recaptured" else None,
+        "replaced": previous if outcome.status == "recaptured" else None,
     }
 
 
@@ -836,8 +976,9 @@ async def holdings_all(
     retry_after}` with the same status vocabulary the walk had. Rate-limit
     discipline is unchanged: the same calls, paced in one place instead of N.
 
-    The bucket set comes from the cached summary when fresh enough, else one
-    snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
+    The bucket set comes from the cached summary — fresh, or stale inside the
+    summary's stale-while-revalidate window, since that is the row the reader
+    is being shown — else one snapshot read. A snapshot-level failure (`not_linked`, …) still fails the
     whole call — there is no bucket list without it.
     """
     asset_names: list[str] = []
@@ -847,6 +988,21 @@ async def holdings_all(
                 session, user_id, portfolio_cache.summary_key(),
                 max_age=SUMMARY_TTL_SECONDS,
             )
+        if summary_cached is None and session is not None:
+            # Past the TTL but inside the stale-while-revalidate window, the
+            # summary row is exactly what `/summary` is serving this reader
+            # right now, and the dashboard maps the batch onto *that* row's
+            # buckets. Taking the list from it keeps the two in step and saves
+            # a source round trip in front of every bucket read; the summary's
+            # own background revalidation re-reads the snapshot regardless.
+            with span(request, CACHE):
+                stale = await portfolio_cache.get_with_age(
+                    session, user_id, portfolio_cache.summary_key()
+                )
+            if stale is not None:
+                age = (datetime.now(timezone.utc) - stale[1]).total_seconds()
+                if age <= SUMMARY_STALE_MAX_SECONDS:
+                    summary_cached = stale[0]
         if summary_cached is not None:
             asset_names = [
                 s.get("asset_type", "")
@@ -855,7 +1011,7 @@ async def holdings_all(
             ]
     if not asset_names:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 snapshot = await connector.fetch_snapshot(user_id)
         except PortfolioSourceError as exc:
             _fail(exc)
@@ -874,6 +1030,9 @@ async def holdings_all(
     # Phase 1 — cache, strictly sequential. One request-scoped `AsyncSession`
     # is not concurrency-safe, so every statement that touches the database
     # runs here or in phase 3, never inside the concurrent phase 2.
+    # Manual investments are read once and grouped: they merge into many
+    # buckets (gold into UNKNOWN, EPF into EPF, …), so one read serves them all.
+    manual_by_type = await _manual_investment_holdings(session, user_id)
     buckets: dict[str, dict[str, Any]] = {}
     missing: list[AssetType] = []
     if not fresh:
@@ -882,6 +1041,9 @@ async def holdings_all(
             if rows is None:
                 missing.append(asset_type)
             else:
+                extra = manual_by_type.get(asset_type.value, [])
+                if extra:
+                    rows = [*rows, *extra]
                 buckets[asset_type.value] = {
                     "asset_type": asset_type.value,
                     "status": "ok",
@@ -902,10 +1064,11 @@ async def holdings_all(
                 request, user_id, connector, asset_type
             )
 
-    fetched = await asyncio.gather(*(_one(t) for t in missing))
+    with fresh_reads(fresh):
+        fetched = await asyncio.gather(*(_one(t) for t in missing))
     # Phase 3 — serialize + cache, sequential again. Only `ok` rows are
-    # cached, and the FD manual merge stays after the write (B10): manual rows
-    # are freshly valued on every read, never baked into the vendor answer.
+    # cached, and the manual merges stay after the write (B10, #55): manual
+    # rows are freshly valued on every read, never baked into the vendor answer.
     for asset_type, (status, rows, retry_after) in fetched:
         serialized = [_holding_json(h) for h in rows]
         if status == "ok":
@@ -924,13 +1087,36 @@ async def holdings_all(
                 manual = await _manual_holdings(session, user_id)
                 if manual:
                     serialized = [*serialized, *manual]
+        extra = manual_by_type.get(asset_type.value, [])
+        if extra:
+            serialized = [*serialized, *extra]
         buckets[asset_type.value] = {
             "asset_type": asset_type.value,
             "status": status,
             "holdings": serialized,
             "retry_after": retry_after,
         }
-    return {"buckets": [buckets[t.value] for t in ordered]}
+    # Manual rows in a bucket the source never reported (gold, unlisted
+    # equity and "other" land in UNKNOWN, which IND Money rarely reports; an
+    # EPF elsewhere when the source holds none) still count toward net worth,
+    # so they get a bucket of their own rather than vanishing from the table.
+    # Manual FDs ride the same rule when the source reports no FD bucket.
+    if AssetType.FD.value not in seen:
+        manual_fds = await _manual_holdings(session, user_id)
+        if manual_fds:
+            manual_by_type = {
+                **manual_by_type,
+                AssetType.FD.value: [*manual_fds, *manual_by_type.get(AssetType.FD.value, [])],
+            }
+    manual_only = [name for name in manual_by_type if name not in seen and manual_by_type[name]]
+    for name in manual_only:
+        buckets[name] = {
+            "asset_type": name,
+            "status": "ok",
+            "holdings": manual_by_type[name],
+            "retry_after": None,
+        }
+    return {"buckets": [*(buckets[t.value] for t in ordered), *(buckets[n] for n in manual_only)]}
 
 
 @router.get("/holdings")
@@ -952,12 +1138,12 @@ async def holdings(
     Cached per asset type (issue #15), which is what makes a second visit to
     Holdings free: one bucket walk is most of the source's per-minute budget.
 
-    **FD is the one bucket with a second source.** The user's manually entered
-    deposits (card B10) are appended *after* the cache read and write, so they
-    are always freshly valued, never baked into the vendor's cached answer, and
-    a write to `/portfolio/fds` shows up on the very next read with no cache
-    invalidation anywhere. They carry ``source: "manual"``; every vendor row is
-    untouched, and every other asset type is byte-identical to before.
+    **Manual rows are the second source.** The user's fixed deposits (card B10)
+    and other user-supplied holdings (issue #55) are appended *after* the cache
+    read and write, so they are always fresh, never baked into the vendor's
+    cached answer, and a write to their CRUD routes shows up on the very next
+    read with no cache invalidation anywhere. They carry ``source: "manual"``;
+    every vendor row is untouched.
     """
     parsed = _asset_type(asset_type)
     key = portfolio_cache.holdings_key(parsed.value)
@@ -969,7 +1155,7 @@ async def holdings(
             )
     if payload is None:
         try:
-            with span(request, SRC):
+            with span(request, SRC), fresh_reads(fresh):
                 rows = await connector.fetch_holdings(user_id, parsed)
         except PortfolioSourceError as exc:
             _fail(exc)
@@ -992,6 +1178,9 @@ async def holdings(
             # just handed to the cache writer, and a manual row must never end
             # up inside a cached vendor answer.
             payload = {**payload, "holdings": [*payload["holdings"], *manual]}
+    extra = (await _manual_investment_holdings(session, user_id)).get(parsed.value, [])
+    if extra:
+        payload = {**payload, "holdings": [*payload["holdings"], *extra]}
     return payload
 
 
