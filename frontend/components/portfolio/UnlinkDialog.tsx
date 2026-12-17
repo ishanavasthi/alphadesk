@@ -105,7 +105,7 @@ export function UnlinkDialog({
                 type="button"
                 onClick={() => void onUnlink()}
                 disabled={busy}
-                className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+                className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-[var(--adp-accent-ink)] transition hover:brightness-110 disabled:opacity-50"
               >
                 {busy ? "Disconnecting…" : "Unlink"}
               </button>

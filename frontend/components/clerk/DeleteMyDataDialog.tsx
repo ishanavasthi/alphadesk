@@ -98,7 +98,7 @@ export function DeleteMyDataDialog({ open, onClose }: { open: boolean; onClose: 
             type="button"
             onClick={onDelete}
             disabled={!armed}
-            className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-white transition hover:brightness-110 disabled:opacity-50"
+            className="rounded-md bg-[var(--adp-bad)] px-3.5 py-1.5 text-[13px] font-semibold text-[var(--adp-accent-ink)] transition hover:brightness-110 disabled:opacity-50"
           >
             {busy ? "Deleting…" : "Delete everything"}
           </button>
